@@ -73,6 +73,9 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	normalizeCodexInstructionsDoc(doc)
 	baseURL, _ := metaCreds(auth)
 	sanitizeOpenAIResponsesReasoningEncryptedContentForMetaBaseURLDoc(ctx, "meta executor", doc, baseURL)
+	// Meta rejects additional_tools input items; promote their declarations
+	// to top-level tools before the tool sanitizers below run over them.
+	helps.PromoteMetaAdditionalToolsDoc(doc)
 	helps.SanitizeMetaWebSearchToolsDoc(doc)
 	helps.StripMetaToolSchemaKeywordsDoc(doc)
 	helps.NormalizeCodexToolIntegerTypesDoc(doc, opts.Headers)

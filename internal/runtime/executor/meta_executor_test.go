@@ -249,6 +249,57 @@ func TestMetaExecutor_StripsPatternFromToolSchemas(t *testing.T) {
 	}
 }
 
+// Regression: Claude Code's mid-conversation tool changes arrive as a
+// role=system message with tool_addition blocks, which the Claude->Codex
+// translator turns into an input additional_tools item. Meta rejects that
+// item type with 400 "`input[N]` did not match any supported type", so the
+// executor must promote the declarations to top-level tools instead.
+func TestMetaExecutor_PromotesClaudeToolAdditionTools(t *testing.T) {
+	var capturedBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/responses" {
+			capturedBody, _ = io.ReadAll(r.Body)
+			writeMetaResponsesOK(w, "ok")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	exec := NewMetaExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		Provider: "meta",
+		Attributes: map[string]string{
+			"api_key":  "valid-token",
+			"base_url": server.URL,
+		},
+	}
+	payload := []byte(`{"model":"muse-spark-1.3","max_tokens":100,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"note"},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"docs_batch","description":"create a doc","input_schema":{"type":"object","properties":{"x":{"type":"string"}}}}}}]},{"role":"user","content":"again"}],"tools":[{"name":"lookup","description":"look up","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}}]}`)
+	req := cliproxyexecutor.Request{Model: "muse-spark-1.3", Payload: payload}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("claude")}
+
+	if _, err := exec.Execute(context.Background(), auth, req, opts); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if len(capturedBody) == 0 {
+		t.Fatalf("expected upstream request body to be captured")
+	}
+	if item := ojson.GetBytes(capturedBody, "input.#(type==\"additional_tools\")"); item.Exists() {
+		t.Fatalf("additional_tools input item was not promoted: %s", capturedBody)
+	}
+	var names []string
+	for _, tool := range ojson.GetBytes(capturedBody, "tools").Array() {
+		names = append(names, tool.Get("name").String())
+	}
+	found := map[string]bool{}
+	for _, name := range names {
+		found[name] = true
+	}
+	if !found["lookup"] || !found["docs_batch"] {
+		t.Fatalf("tools = %v, want lookup and promoted docs_batch: %s", names, capturedBody)
+	}
+}
+
 func mapToJSON(m map[string]any) string {
 	b, _ := json.Marshal(m)
 	return string(b)
@@ -1890,12 +1941,16 @@ func TestMetaExecutor_NormalizesToolFieldsForCodexUserAgent(t *testing.T) {
 		}
 	}
 
-	// Verify input[].additional_tools is also normalized to integer
-	if gotType := ojson.GetBytes(gotBody, "input.#(type==\"additional_tools\").tools.0.parameters.properties.yield_time_ms.type").String(); gotType != "integer" {
-		t.Fatalf("Meta Execute additional_tools yield_time_ms type = %q, want integer", gotType)
+	// additional_tools items are promoted to top-level tools (Meta rejects
+	// the input item itself), and the promoted tool is also normalized.
+	if item := ojson.GetBytes(gotBody, "input.#(type==\"additional_tools\")"); item.Exists() {
+		t.Fatalf("Meta Execute left an additional_tools input item in the body: %s", gotBody)
+	}
+	if gotType := ojson.GetBytes(gotBody, "tools.#(name==\"functions__exec_command\").parameters.properties.yield_time_ms.type").String(); gotType != "integer" {
+		t.Fatalf("Meta Execute promoted additional_tools yield_time_ms type = %q, want integer", gotType)
 	}
 
-	// 4. Test ExecuteStream: verify both tools and additional_tools are normalized to integer
+	// 4. Test ExecuteStream: verify both tools and promoted additional_tools are normalized to integer
 	gotBody = nil
 	streamResult, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "muse-spark-1.3",
@@ -1912,8 +1967,11 @@ func TestMetaExecutor_NormalizesToolFieldsForCodexUserAgent(t *testing.T) {
 	if gotType := ojson.GetBytes(gotBody, "tools.#(name==\"exec_command\").parameters.properties.yield_time_ms.type").String(); gotType != "integer" {
 		t.Fatalf("Meta stream tools exec_command yield_time_ms type = %q, want integer", gotType)
 	}
-	if gotType := ojson.GetBytes(gotBody, "input.#(type==\"additional_tools\").tools.0.parameters.properties.yield_time_ms.type").String(); gotType != "integer" {
-		t.Fatalf("Meta stream additional_tools yield_time_ms type = %q, want integer", gotType)
+	if item := ojson.GetBytes(gotBody, "input.#(type==\"additional_tools\")"); item.Exists() {
+		t.Fatalf("Meta stream left an additional_tools input item in the body: %s", gotBody)
+	}
+	if gotType := ojson.GetBytes(gotBody, "tools.#(name==\"functions__exec_command\").parameters.properties.yield_time_ms.type").String(); gotType != "integer" {
+		t.Fatalf("Meta stream promoted additional_tools yield_time_ms type = %q, want integer", gotType)
 	}
 }
 

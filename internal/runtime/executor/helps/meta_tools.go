@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 )
@@ -60,6 +61,91 @@ func SanitizeMetaWebSearchToolsDoc(doc *ojson.Doc) bool {
 		}
 	}
 	return modified
+}
+
+// PromoteMetaAdditionalTools moves Responses Lite tool declarations from
+// input[].additional_tools items to the top-level tools array because Meta
+// rejects additional_tools input items outright (400 "`input[N]` did not
+// match any supported type"). Declarations are deduplicated by tool name
+// with first-wins precedence so top-level tools remain authoritative over
+// historical additional_tools copies, mirroring promoteXAIAdditionalTools.
+func PromoteMetaAdditionalTools(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	doc := ojson.NewDoc(body)
+	if !PromoteMetaAdditionalToolsDoc(doc) {
+		return body
+	}
+	return doc.Bytes()
+}
+
+// PromoteMetaAdditionalToolsDoc is the ojson.Doc counterpart of
+// PromoteMetaAdditionalTools.
+func PromoteMetaAdditionalToolsDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	input := doc.Get("input")
+	if !input.IsArray() {
+		return false
+	}
+	var remaining []string
+	var promoted []ojson.Result
+	found := false
+	for _, item := range input.Array() {
+		if item.Get("type").String() != "additional_tools" {
+			remaining = append(remaining, item.Raw)
+			continue
+		}
+		found = true
+		promoted = append(promoted, item.Get("tools").Array()...)
+	}
+	if !found {
+		return false
+	}
+
+	seenNames := make(map[string]struct{})
+	var toolRaws []string
+	appendTool := func(tool ojson.Result) {
+		if name := metaPromotedToolName(tool); name != "" {
+			if _, exists := seenNames[name]; exists {
+				return
+			}
+			seenNames[name] = struct{}{}
+		}
+		toolRaws = append(toolRaws, tool.Raw)
+	}
+	if tools := doc.Get("tools"); tools.IsArray() {
+		for _, tool := range tools.Array() {
+			appendTool(tool)
+		}
+	}
+	for _, tool := range promoted {
+		appendTool(tool)
+	}
+
+	if errSet := doc.SetRawBytes("input", []byte("["+strings.Join(remaining, ",")+"]")); errSet != nil {
+		return false
+	}
+	if len(toolRaws) > 0 {
+		if errSet := doc.SetRawBytes("tools", []byte("["+strings.Join(toolRaws, ",")+"]")); errSet != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// metaPromotedToolName returns the dedupe key for a promoted tool
+// declaration: its name for function, custom, and namespace tools. Hosted
+// tools without such a name return "" and are never deduplicated.
+func metaPromotedToolName(tool ojson.Result) string {
+	switch strings.TrimSpace(tool.Get("type").String()) {
+	case "function", "custom", "namespace":
+		return strings.TrimSpace(tool.Get("name").String())
+	default:
+		return ""
+	}
 }
 
 // metaToolSchemaKeywordDenylist lists JSON Schema keywords Meta rejects in
