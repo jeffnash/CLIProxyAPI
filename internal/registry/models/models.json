@@ -1817,6 +1817,98 @@
       }
     },
     {
+      "id": "gemini-4-carbon",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Carbon",
+      "name": "gemini-4-carbon",
+      "description": "Gemini 4 Carbon",
+      "context_length": 1048576,
+      "max_completion_tokens": 1048576,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Hydrogen",
+      "name": "gemini-4-hydrogen",
+      "description": "Gemini 4 Hydrogen",
+      "context_length": 1048576,
+      "max_completion_tokens": 1048576,
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-omni-1.2-flash",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini Omni 1.2 Flash",
+      "name": "gemini-omni-1.2-flash",
+      "description": "Gemini Omni 1.2 Flash",
+      "context_length": 131072,
+      "max_completion_tokens": 260640,
+      "thinking": {
+        "min": 128,
+        "max": 32768,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "video"
+      ]
+    },
+    {
       "id": "gemini-3-pro-preview",
       "object": "model",
       "created": 1737158400,
@@ -1959,35 +2051,6 @@
           "high"
         ]
       }
-    },
-    {
-      "id": "gemini-omni-1.2-flash",
-      "object": "model",
-      "owned_by": "google",
-      "type": "gemini",
-      "display_name": "Gemini Omni 1.2 Flash",
-      "name": "gemini-omni-1.2-flash",
-      "description": "Gemini Omni 1.2 Flash",
-      "context_length": 131072,
-      "max_completion_tokens": 260640,
-      "thinking": {
-        "min": 128,
-        "max": 32768,
-        "dynamic_allowed": true,
-        "levels": [
-          "low",
-          "high"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image",
-        "video"
-      ],
-      "supportedOutputModalities": [
-        "text",
-        "video"
-      ]
     }
   ],
   "gemini-cli": [
@@ -4738,6 +4801,75 @@
       }
     },
     {
+      "id": "gemini-4-carbon-high",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "supports_web_search": true,
+      "display_name": "Gemini 4 Carbon",
+      "name": "gemini-4-carbon-high",
+      "description": "Gemini 4 Carbon (High)",
+      "context_length": 1048576,
+      "max_completion_tokens": 1048576,
+      "thinking": {
+        "min": 1,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen-xhigh",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "supports_web_search": true,
+      "display_name": "Gemini 4 Hydrogen",
+      "name": "gemini-4-hydrogen-xhigh",
+      "description": "Gemini 4 Hydrogen (XHigh)",
+      "context_length": 1048576,
+      "max_completion_tokens": 1048576,
+      "thinking": {
+        "min": 1,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
       "id": "gemini-3.8-flash-high",
       "object": "model",
       "owned_by": "antigravity",
@@ -4746,6 +4878,40 @@
       "display_name": "Gemini 3.8 Flash",
       "name": "gemini-3.8-flash-high",
       "description": "Gemini 3.8 Flash (High)",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 1,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-3.8-flash-tiered",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "supports_web_search": true,
+      "display_name": "Gemini 3.8 Flash (Tiered)",
+      "name": "gemini-3.8-flash-tiered",
+      "description": "Gemini 3.8 Flash (Tiered)",
       "context_length": 1048576,
       "max_completion_tokens": 65536,
       "thinking": {
@@ -5284,90 +5450,6 @@
       "max_completion_tokens": 32768
     },
     {
-      "id": "grok-4.6-high",
-      "object": "model",
-      "created": 1786492800,
-      "owned_by": "xai",
-      "type": "xai",
-      "display_name": "Grok 4.6 High",
-      "name": "grok-4.6-high",
-      "description": "xAI Grok 4.6 with high reasoning effort.",
-      "context_length": 500000,
-      "max_completion_tokens": 65536,
-      "thinking": {
-        "zero_allowed": true,
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      }
-    },
-    {
-      "id": "grok-4.6-xhigh",
-      "object": "model",
-      "created": 1786492800,
-      "owned_by": "xai",
-      "type": "xai",
-      "display_name": "Grok 4.6 Xhigh",
-      "name": "grok-4.6-xhigh",
-      "description": "xAI Grok 4.6 with xhigh reasoning effort.",
-      "context_length": 500000,
-      "max_completion_tokens": 65536,
-      "thinking": {
-        "zero_allowed": true,
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      }
-    },
-    {
-      "id": "grok-4.7-high",
-      "object": "model",
-      "created": 1789948800,
-      "owned_by": "xai",
-      "type": "xai",
-      "display_name": "Grok 4.7 High",
-      "name": "grok-4.7-high",
-      "description": "xAI Grok 4.7 with high reasoning effort.",
-      "context_length": 500000,
-      "max_completion_tokens": 65536,
-      "thinking": {
-        "zero_allowed": true,
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      }
-    },
-    {
-      "id": "grok-4.7-xhigh",
-      "object": "model",
-      "created": 1789948800,
-      "owned_by": "xai",
-      "type": "xai",
-      "display_name": "Grok 4.7 Xhigh",
-      "name": "grok-4.7-xhigh",
-      "description": "xAI Grok 4.7 with xhigh reasoning effort.",
-      "context_length": 500000,
-      "max_completion_tokens": 65536,
-      "thinking": {
-        "zero_allowed": true,
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh"
-        ]
-      }
-    },
-    {
       "id": "grok-imagine-image",
       "object": "model",
       "created": 1769558400,
@@ -5463,9 +5545,127 @@
       "supportedOutputModalities": [
         "video"
       ]
+    },
+    {
+      "id": "grok-4.6-high",
+      "object": "model",
+      "created": 1786492800,
+      "owned_by": "xai",
+      "type": "xai",
+      "display_name": "Grok 4.6 High",
+      "name": "grok-4.6-high",
+      "description": "xAI Grok 4.6 with high reasoning effort.",
+      "context_length": 500000,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "zero_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "id": "grok-4.6-xhigh",
+      "object": "model",
+      "created": 1786492800,
+      "owned_by": "xai",
+      "type": "xai",
+      "display_name": "Grok 4.6 Xhigh",
+      "name": "grok-4.6-xhigh",
+      "description": "xAI Grok 4.6 with xhigh reasoning effort.",
+      "context_length": 500000,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "zero_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "id": "grok-4.7-high",
+      "object": "model",
+      "created": 1789948800,
+      "owned_by": "xai",
+      "type": "xai",
+      "display_name": "Grok 4.7 High",
+      "name": "grok-4.7-high",
+      "description": "xAI Grok 4.7 with high reasoning effort.",
+      "context_length": 500000,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "zero_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
+      "id": "grok-4.7-xhigh",
+      "object": "model",
+      "created": 1789948800,
+      "owned_by": "xai",
+      "type": "xai",
+      "display_name": "Grok 4.7 Xhigh",
+      "name": "grok-4.7-xhigh",
+      "description": "xAI Grok 4.7 with xhigh reasoning effort.",
+      "context_length": 500000,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "zero_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
     }
   ],
   "meta": [
+    {
+      "id": "muse-ember-1.0",
+      "object": "model",
+      "created": 1794182400,
+      "owned_by": "meta",
+      "type": "meta",
+      "display_name": "Muse Ember 1.0",
+      "name": "muse-ember-1.0",
+      "description": "Meta's smallest and most efficient model designed for complex reasoning execution, tool calls, coding subtasks, routing, extraction, and long document parsing.",
+      "context_length": 1048576,
+      "max_completion_tokens": 524288,
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
     {
       "id": "muse-wonder-1.0",
       "object": "model",
@@ -5568,37 +5768,6 @@
       "display_name": "Muse Wonder Full 1.0 Contributor",
       "name": "muse-wonder-full-1.0-contributor",
       "description": "Meta's most capable model, built for complex software engineering and long-horizon agentic work.",
-      "context_length": 1007997,
-      "max_completion_tokens": 128000,
-      "thinking": {
-        "levels": [
-          "minimal",
-          "low",
-          "medium",
-          "high",
-          "xhigh",
-          "max"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image",
-        "video",
-        "audio"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ]
-    },
-    {
-      "id": "muse-ember-1.0",
-      "object": "model",
-      "created": 1791763200,
-      "owned_by": "meta",
-      "type": "meta",
-      "display_name": "Muse Ember 1.0",
-      "name": "muse-ember-1.0",
-      "description": "Meta's Muse Ember 1.0 model, served alongside the Wonder family.",
       "context_length": 1007997,
       "max_completion_tokens": 128000,
       "thinking": {
