@@ -1,11 +1,51 @@
 package registry
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 const codex52Created = 1765440000
 const codex53Created = 1770307200
 const codex54Created = 1772668800
 const codex55Created = 1776902400
+
+// enrichedCodexTiers holds the built Codex tier lists for one loaded static
+// catalog. Enrichment (fork extras + alias expansion + built-ins) is a pure
+// function of the parsed catalog, which is immutable until the updater swaps
+// it for a new one, so the result is memoized per catalog generation.
+// LookupStaticModelInfo calls the tier getters on every lookup; without this
+// cache each lookup re-clones and re-expands all four tiers.
+var enrichedCodexTiers struct {
+	mu    sync.Mutex
+	src   *staticModelsJSON
+	tiers [4][]*ModelInfo
+}
+
+// codexTierMasters returns the enriched tier lists for the currently loaded
+// catalog. The returned slices are shared masters: callers must not mutate
+// them (clone before handing entries out).
+func codexTierMasters() [4][]*ModelInfo {
+	data := getModels()
+	enrichedCodexTiers.mu.Lock()
+	defer enrichedCodexTiers.mu.Unlock()
+	if enrichedCodexTiers.src != data {
+		enrichedCodexTiers.tiers = [4][]*ModelInfo{
+			WithCodexBuiltins(enrichCodexModels(data.CodexFree)),
+			WithCodexBuiltins(enrichCodexModels(data.CodexTeam)),
+			WithCodexBuiltins(enrichCodexModels(data.CodexPlus)),
+			WithCodexBuiltins(enrichCodexModels(data.CodexPro)),
+		}
+		enrichedCodexTiers.src = data
+	}
+	return enrichedCodexTiers.tiers
+}
+
+// cachedCodexTierModels returns a fresh clone of the enriched tier list
+// (0=free, 1=team, 2=plus, 3=pro) for the currently loaded catalog.
+func cachedCodexTierModels(tier int) []*ModelInfo {
+	return cloneModelInfos(codexTierMasters()[tier])
+}
 
 func enrichCodexModels(models []*ModelInfo) []*ModelInfo {
 	base := cloneModelInfos(models)

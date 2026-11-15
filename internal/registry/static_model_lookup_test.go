@@ -86,6 +86,24 @@ func TestLookupStaticModelInfoDevinRefreshAndFallback(t *testing.T) {
 	}
 }
 
+func TestLookupStaticModelInfoReturnsIndependentClones(t *testing.T) {
+	// Indexed channels share master entries; mutating a returned clone must
+	// not leak into later lookups.
+	first := LookupStaticModelInfo("gpt-5.2")
+	if first == nil || first.Thinking == nil || len(first.Thinking.Levels) == 0 {
+		t.Fatalf("expected gpt-5.2 with thinking levels, got %+v", first)
+	}
+	first.Thinking.Levels[0] = "mutated"
+	first.DisplayName = "mutated"
+	second := LookupStaticModelInfo("gpt-5.2")
+	if second == nil {
+		t.Fatal("second lookup returned nil")
+	}
+	if second.DisplayName == "mutated" || (len(second.Thinking.Levels) > 0 && second.Thinking.Levels[0] == "mutated") {
+		t.Fatalf("lookup result shares state with the static index: %+v", second)
+	}
+}
+
 func TestLookupStaticModelInfoUsesEffectiveMetaCatalog(t *testing.T) {
 	modelsCatalogStore.mu.RLock()
 	original := modelsCatalogStore.data

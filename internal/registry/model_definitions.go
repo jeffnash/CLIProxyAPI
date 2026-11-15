@@ -4,6 +4,7 @@ package registry
 
 import (
 	"strings"
+	"sync"
 )
 
 const (
@@ -71,22 +72,22 @@ func GetAIStudioModels() []*ModelInfo {
 
 // GetCodexFreeModels returns model definitions for the Codex free plan tier.
 func GetCodexFreeModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexFree))
+	return cachedCodexTierModels(0)
 }
 
 // GetCodexTeamModels returns model definitions for the Codex team plan tier.
 func GetCodexTeamModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexTeam))
+	return cachedCodexTierModels(1)
 }
 
 // GetCodexPlusModels returns model definitions for the Codex plus plan tier.
 func GetCodexPlusModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexPlus))
+	return cachedCodexTierModels(2)
 }
 
 // GetCodexProModels returns model definitions for the Codex pro plan tier.
 func GetCodexProModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexPro))
+	return cachedCodexTierModels(3)
 }
 
 // GetQwenModels returns the standard Qwen model definitions.
@@ -808,6 +809,76 @@ func GetMetaModels() []*ModelInfo {
 	return cloneModelInfos(getModels().Meta)
 }
 
+// staticModelIndex memoizes exact-ID static lookups per catalog generation.
+// Rebuilding the channel lists (above all the enriched Codex tiers) on every
+// lookup made bulk registration quadratic: each Register rebuilds the alias
+// map for every auth, and each entry resolved through this function. Entries
+// point at immutable catalog/master values; hits are cloned before returning.
+// The Devin and Meta channels keep their live getters (in that order) after
+// an index miss: the Devin catalog refreshes independently of the static
+// catalog generation, and models absent from an active catalog must not
+// resurrect from a stale index.
+var staticModelIndex struct {
+	mu   sync.Mutex
+	src  *staticModelsJSON
+	byID map[string]*ModelInfo
+}
+
+func lookupStaticModelByID(modelID string) *ModelInfo {
+	data := getModels()
+
+	staticModelIndex.mu.Lock()
+	if staticModelIndex.src != data {
+		tiers := codexTierMasters()
+		allModels := [][]*ModelInfo{
+			data.Claude,
+			data.Gemini,
+			data.Vertex,
+			data.AIStudio,
+			tiers[0],
+			tiers[1],
+			tiers[2],
+			tiers[3],
+			data.Qwen,
+			data.IFlow,
+			data.Kimi,
+			data.Antigravity,
+			data.XAI,
+			GetCursorModels(),
+		}
+		byID := make(map[string]*ModelInfo, 256)
+		for _, models := range allModels {
+			for _, m := range models {
+				if m == nil || m.ID == "" {
+					continue
+				}
+				if _, exists := byID[m.ID]; !exists {
+					byID[m.ID] = m
+				}
+			}
+		}
+		staticModelIndex.byID = byID
+		staticModelIndex.src = data
+	}
+	hit := staticModelIndex.byID[modelID]
+	staticModelIndex.mu.Unlock()
+	if hit != nil {
+		return cloneModelInfo(hit)
+	}
+
+	for _, m := range GetDevinModels() {
+		if m != nil && m.ID == modelID {
+			return cloneModelInfo(m)
+		}
+	}
+	for _, m := range data.Meta {
+		if m != nil && m.ID == modelID {
+			return cloneModelInfo(m)
+		}
+	}
+	return nil
+}
+
 // LookupStaticModelInfo searches all static model definitions for a model by ID.
 // Returns nil if no matching model is found.
 func LookupStaticModelInfo(modelID string) *ModelInfo {
@@ -815,35 +886,10 @@ func LookupStaticModelInfo(modelID string) *ModelInfo {
 		return nil
 	}
 
+	if hit := lookupStaticModelByID(modelID); hit != nil {
+		return hit
+	}
 	data := getModels()
-	allModels := [][]*ModelInfo{
-		data.Claude,
-		data.Gemini,
-		data.Vertex,
-		data.AIStudio,
-		GetCodexFreeModels(),
-		GetCodexTeamModels(),
-		GetCodexPlusModels(),
-		GetCodexProModels(),
-		data.Qwen,
-		data.IFlow,
-		data.Kimi,
-		data.Antigravity,
-		data.XAI,
-		GetCursorModels(),
-		// The getters return the active (possibly refreshed) catalog and
-		// fall back to the embedded static catalog when no refresh is
-		// active; models absent from an active catalog must not resurrect.
-		GetDevinModels(),
-		GetMetaModels(),
-	}
-	for _, models := range allModels {
-		for _, m := range models {
-			if m != nil && m.ID == modelID {
-				return cloneModelInfo(m)
-			}
-		}
-	}
 
 	// Dated and bracketed Claude variants (claude-sonnet-5-5-20261001,
 	// claude-opus-5-5[1m]) share the capabilities of their catalog entry.
