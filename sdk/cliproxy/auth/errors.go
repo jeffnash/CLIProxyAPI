@@ -428,7 +428,17 @@ func (e *poolCooldownTerminalError) StatusCode() int {
 }
 
 func (e *poolCooldownTerminalError) RetryAfter() *time.Duration {
-	if e == nil || e.deadline.IsZero() {
+	if e == nil {
+		return nil
+	}
+	// A trusted retry-after recorded for the wrapped rejection outranks the
+	// pool deadline here, matching retryAfterFromError's precedence; the
+	// pool deadline still governs SafeResponseHeaders, which is what
+	// client-facing responses are built from.
+	if trusted := trustedRetryAfterFromError(e.cause); trusted != nil {
+		return trusted
+	}
+	if e.deadline.IsZero() {
 		return nil
 	}
 	remaining := time.Until(e.deadline)
