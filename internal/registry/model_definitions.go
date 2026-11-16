@@ -4,6 +4,7 @@ package registry
 
 import (
 	"strings"
+	"sync"
 )
 
 const (
@@ -71,22 +72,22 @@ func GetAIStudioModels() []*ModelInfo {
 
 // GetCodexFreeModels returns model definitions for the Codex free plan tier.
 func GetCodexFreeModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexFree))
+	return cloneModelInfos(codexTierModels(codexTierFree))
 }
 
 // GetCodexTeamModels returns model definitions for the Codex team plan tier.
 func GetCodexTeamModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexTeam))
+	return cloneModelInfos(codexTierModels(codexTierTeam))
 }
 
 // GetCodexPlusModels returns model definitions for the Codex plus plan tier.
 func GetCodexPlusModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexPlus))
+	return cloneModelInfos(codexTierModels(codexTierPlus))
 }
 
 // GetCodexProModels returns model definitions for the Codex pro plan tier.
 func GetCodexProModels() []*ModelInfo {
-	return WithCodexBuiltins(enrichCodexModels(getModels().CodexPro))
+	return cloneModelInfos(codexTierModels(codexTierPro))
 }
 
 // GetQwenModels returns the standard Qwen model definitions.
@@ -808,6 +809,80 @@ func GetMetaModels() []*ModelInfo {
 	return cloneModelInfos(getModels().Meta)
 }
 
+// staticLookupIndex memoizes LookupStaticModelInfo's scan as an ID map.
+// Building the scan lists calls every model getter, and several getters
+// clone and expand their full catalogs; the lookup runs on hot paths (the
+// auth manager resolves model info for every registered auth while
+// rebuilding capabilities), so rebuilding the lists per call makes large
+// auth pools quadratic. The index is rebuilt only when an input changes:
+// the models catalog pointer (a refreshed catalog swaps it) or the Devin
+// catalog fingerprint. Values are shared and must not be mutated;
+// LookupStaticModelInfo clones the match before returning it.
+var staticLookupIndex = struct {
+	sync.Mutex
+	catalog       *staticModelsJSON
+	devinRevision uint64
+	devinLen      int
+	devinFirst    *ModelInfo
+	byID          map[string]*ModelInfo
+}{}
+
+func lookupStaticModelByID(modelID string) *ModelInfo {
+	staticLookupIndex.Lock()
+	defer staticLookupIndex.Unlock()
+	catalog := getModels()
+	// Fingerprint the Devin store directly: its revision alone does not
+	// capture every state change (the store can be emptied without a load).
+	devinCatalogStore.mu.RLock()
+	devinModels := devinCatalogStore.models
+	devinRevision := devinCatalogStore.revision
+	devinCatalogStore.mu.RUnlock()
+	var devinFirst *ModelInfo
+	if len(devinModels) > 0 {
+		devinFirst = devinModels[0]
+	}
+	if staticLookupIndex.byID == nil || staticLookupIndex.catalog != catalog || staticLookupIndex.devinRevision != devinRevision || staticLookupIndex.devinLen != len(devinModels) || staticLookupIndex.devinFirst != devinFirst {
+		lists := [][]*ModelInfo{
+			catalog.Claude,
+			catalog.Gemini,
+			catalog.Vertex,
+			catalog.AIStudio,
+			codexTierModels(codexTierFree),
+			codexTierModels(codexTierTeam),
+			codexTierModels(codexTierPlus),
+			codexTierModels(codexTierPro),
+			catalog.Qwen,
+			catalog.IFlow,
+			catalog.Kimi,
+			catalog.Antigravity,
+			catalog.XAI,
+			GetCursorModels(),
+			// The getters return the active (possibly refreshed) catalog and
+			// fall back to the embedded static catalog when no refresh is
+			// active; models absent from an active catalog must not resurrect.
+			GetDevinModels(),
+			GetMetaModels(),
+		}
+		byID := make(map[string]*ModelInfo, 512)
+		for _, models := range lists {
+			for _, m := range models {
+				if m == nil || m.ID == "" {
+					continue
+				}
+				if _, exists := byID[m.ID]; !exists {
+					byID[m.ID] = m
+				}
+			}
+		}
+		staticLookupIndex.catalog = catalog
+		staticLookupIndex.devinRevision = devinRevision
+		staticLookupIndex.devinLen = len(devinModels)
+		staticLookupIndex.devinFirst = devinFirst
+		staticLookupIndex.byID = byID
+	}
+	return staticLookupIndex.byID[modelID]
+}
+
 // LookupStaticModelInfo searches all static model definitions for a model by ID.
 // Returns nil if no matching model is found.
 func LookupStaticModelInfo(modelID string) *ModelInfo {
@@ -815,35 +890,11 @@ func LookupStaticModelInfo(modelID string) *ModelInfo {
 		return nil
 	}
 
+	if m := lookupStaticModelByID(modelID); m != nil {
+		return cloneModelInfo(m)
+	}
+
 	data := getModels()
-	allModels := [][]*ModelInfo{
-		data.Claude,
-		data.Gemini,
-		data.Vertex,
-		data.AIStudio,
-		GetCodexFreeModels(),
-		GetCodexTeamModels(),
-		GetCodexPlusModels(),
-		GetCodexProModels(),
-		data.Qwen,
-		data.IFlow,
-		data.Kimi,
-		data.Antigravity,
-		data.XAI,
-		GetCursorModels(),
-		// The getters return the active (possibly refreshed) catalog and
-		// fall back to the embedded static catalog when no refresh is
-		// active; models absent from an active catalog must not resurrect.
-		GetDevinModels(),
-		GetMetaModels(),
-	}
-	for _, models := range allModels {
-		for _, m := range models {
-			if m != nil && m.ID == modelID {
-				return cloneModelInfo(m)
-			}
-		}
-	}
 
 	// Dated and bracketed Claude variants (claude-sonnet-5-5-20261001,
 	// claude-opus-5-5[1m]) share the capabilities of their catalog entry.

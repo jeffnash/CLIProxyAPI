@@ -1,6 +1,9 @@
 package registry
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 const codex52Created = 1765440000
 const codex53Created = 1770307200
@@ -11,6 +14,51 @@ func enrichCodexModels(models []*ModelInfo) []*ModelInfo {
 	base := cloneModelInfos(models)
 	base = appendMissingModelInfos(base, forkAdditionalCodexModels()...)
 	return expandReasoningAliases(base)
+}
+
+// Codex tier indices for the enrichment cache below.
+const (
+	codexTierFree = iota
+	codexTierTeam
+	codexTierPlus
+	codexTierPro
+)
+
+var codexTierRawAccessors = [4]func(*staticModelsJSON) []*ModelInfo{
+	codexTierFree: func(c *staticModelsJSON) []*ModelInfo { return c.CodexFree },
+	codexTierTeam: func(c *staticModelsJSON) []*ModelInfo { return c.CodexTeam },
+	codexTierPlus: func(c *staticModelsJSON) []*ModelInfo { return c.CodexPlus },
+	codexTierPro:  func(c *staticModelsJSON) []*ModelInfo { return c.CodexPro },
+}
+
+// codexTierCache memoizes the fully built Codex tier lists (fork models,
+// reasoning-alias expansion, builtins) for the active models catalog.
+// Building a tier is a pure function of the catalog, but the tier getters
+// run on hot paths such as LookupStaticModelInfo, which the auth manager
+// calls while rebuilding capabilities for every registered auth; rebuilding
+// per call makes large auth pools quadratic. The catalog pointer changes
+// whenever a refreshed catalog is loaded, which invalidates the cache.
+var codexTierCache = struct {
+	sync.Mutex
+	catalog *staticModelsJSON
+	byTier  [4][]*ModelInfo
+}{}
+
+// codexTierModels returns the shared built list for a tier. The slice is
+// cached and must not be mutated; the public getters clone it, and
+// LookupStaticModelInfo only reads it (cloning the one match it returns).
+func codexTierModels(tier int) []*ModelInfo {
+	codexTierCache.Lock()
+	defer codexTierCache.Unlock()
+	catalog := getModels()
+	if codexTierCache.catalog != catalog {
+		codexTierCache.catalog = catalog
+		codexTierCache.byTier = [4][]*ModelInfo{}
+	}
+	if codexTierCache.byTier[tier] == nil {
+		codexTierCache.byTier[tier] = WithCodexBuiltins(enrichCodexModels(codexTierRawAccessors[tier](catalog)))
+	}
+	return codexTierCache.byTier[tier]
 }
 
 // GetOpenAIModels preserves the fork's legacy helper used by Codex alias tests.
