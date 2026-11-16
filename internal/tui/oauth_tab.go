@@ -289,16 +289,24 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 func (m oauthTabModel) startOAuth(provider oauthProvider, generation int) tea.Cmd {
 	return func() tea.Msg {
 
-		// Call the auth URL endpoint with is_webui=true, preserving any
-		// provider query parameters such as the CodeBuddy realm.
-		endpoint, err := url.Parse("/v0/management/" + provider.apiPath)
-		if err != nil {
-			return oauthStartMsg{generation: generation, err: fmt.Errorf("failed to start %s login: %w", provider.name, err)}
+		var data map[string]any
+		var err error
+		if strings.Contains(provider.apiPath, "?") {
+			// Providers whose apiPath carries query parameters (the CodeBuddy
+			// realms) only exist on the v0 route; call it directly with
+			// is_webui=true, preserving the parameters.
+			endpoint, errParse := url.Parse("/v0/management/" + provider.apiPath)
+			if errParse != nil {
+				return oauthStartMsg{generation: generation, err: fmt.Errorf("failed to start %s login: %w", provider.name, errParse)}
+			}
+			query := endpoint.Query()
+			query.Set("is_webui", "true")
+			endpoint.RawQuery = query.Encode()
+			data, err = m.client.getJSON(endpoint.String())
+		} else {
+			// Call the shared v8 auth-url endpoint (falls back to the v0 route).
+			data, err = m.client.StartOAuthFlow(provider.apiPath)
 		}
-		query := endpoint.Query()
-		query.Set("is_webui", "true")
-		endpoint.RawQuery = query.Encode()
-		data, err := m.client.getJSON(endpoint.String())
 
 		if err != nil {
 			return oauthStartMsg{generation: generation, err: fmt.Errorf("failed to start %s login: %w", provider.name, err)}

@@ -127,7 +127,6 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	cfg.SanitizeClaudeKeys()
 
 	cfg.SanitizeKiroKeys()
-
 	cfg.SanitizeAntigravity()
 	cfg.SanitizeDevin()
 

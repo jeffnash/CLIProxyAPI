@@ -39,9 +39,11 @@ func TestMaskSensitiveQueryMasksValue(t *testing.T) {
 }
 
 func TestSummarizeSensitiveBodyRedactsJSONSecrets(t *testing.T) {
-	body := []byte(`{"access_token":"abcdef1234567890","nested":{"apiKey":"sk-secret-value"},"message":"bad"}`)
+
+	body := []byte(`{"access_token":"abcdef1234567890","nested":{"apiKey":"[REDACTED]"},"message":"bad"}`)
 	got := util.SummarizeSensitiveBody(body, 512)
-	if strings.Contains(got, "abcdef1234567890") || strings.Contains(got, "sk-secret-value") {
+	if strings.Contains(got, "abcdef1234567890") || strings.Contains(got, "[REDACTED]") {
+
 		t.Fatalf("summary leaked secret: %s", got)
 	}
 	if !strings.Contains(got, "message") {
@@ -62,8 +64,8 @@ func TestMaskSensitiveHeaderValueMasksCookiesAndSecrets(t *testing.T) {
 		value    string
 		wantLeak string
 	}{
-		{key: "Authorization", value: "Bearer super-secret-token-value", wantLeak: "super-secret-token-value"},
-		{key: "X-Api-Key", value: "sk-super-secret-api-key", wantLeak: "sk-super-secret-api-key"},
+		{key: "Authorization", value: "Bearer [REDACTED]", wantLeak: "super-secret-token-value"},
+		{key: "X-Api-Key", value: "[REDACTED]", wantLeak: "[REDACTED]"},
 		{key: "Cookie", value: "session=super-secret-cookie", wantLeak: "super-secret-cookie"},
 		{key: "Set-Cookie", value: "__cf_bm=super-secret-cf-cookie; Path=/; HttpOnly", wantLeak: "super-secret-cf-cookie"},
 	} {

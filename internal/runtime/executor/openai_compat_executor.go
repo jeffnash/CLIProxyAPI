@@ -259,7 +259,6 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		return resp, err
 	}
 
-	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
 	helps.RecordOpenAIReasoningContentForToolCalls(auth, body)
 
 	reporter.ObserveResponseModel(body)

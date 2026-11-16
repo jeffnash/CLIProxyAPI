@@ -69,10 +69,12 @@ func TestStartOAuthPreservesRealm(t *testing.T) {
 }
 
 func TestStartOAuthExistingProviderUnchanged(t *testing.T) {
-	var rawQuery string
+	var gotPath, gotProvider, gotWebUI string
 	var queryCount int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rawQuery = r.URL.RawQuery
+		gotPath = r.URL.Path
+		gotProvider = r.URL.Query().Get("provider")
+		gotWebUI = r.URL.Query().Get("is_webui")
 		queryCount = len(r.URL.Query())
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"url":"https://example.com/auth","state":"s1","flow":"device"}`))
@@ -83,8 +85,9 @@ func TestStartOAuthExistingProviderUnchanged(t *testing.T) {
 	if msg := cmd().(oauthStartMsg); msg.err != nil {
 		t.Fatalf("start: %v", msg.err)
 	}
-	if rawQuery != "is_webui=true" || queryCount != 1 {
-		t.Fatalf("query = %q", rawQuery)
+	// Providers without apiPath query parameters use the shared v8 endpoint.
+	if gotPath != "/v8/management/oauth/auth-url" || gotProvider != "kimi" || gotWebUI != "true" || queryCount != 2 {
+		t.Fatalf("path=%q provider=%q webui=%q queries=%d", gotPath, gotProvider, gotWebUI, queryCount)
 	}
 }
 

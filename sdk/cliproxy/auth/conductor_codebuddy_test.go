@@ -178,7 +178,7 @@ func TestConductorCodeBuddyRequestScopedNoRotation(t *testing.T) {
 	}
 }
 
-func TestConductorCodeBuddyRetryAfterPreserved(t *testing.T) {
+func TestConductorCodeBuddyRetryAfterReportsPoolRecovery(t *testing.T) {
 	transport := &codeBuddyConductorTransport{handle: func(_ codeBuddyConductorCall, req *http.Request) (*http.Response, error) {
 		return codeBuddyConductorJSON(429, `{"code":0,"msg":"slow down"}`, map[string]string{"Retry-After": "3"}), nil
 	}}
@@ -189,9 +189,12 @@ func TestConductorCodeBuddyRetryAfterPreserved(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
+	// The upstream 3s hint is below the quota cooldown floor; with the only
+	// credential blocked, the terminal error reports actual pool recovery
+	// (~10s floor) rather than the attempt hint.
 	var withDelay interface{ RetryAfter() *time.Duration }
-	if !errors.As(err, &withDelay) || withDelay.RetryAfter() == nil || *withDelay.RetryAfter() > 3*time.Second || *withDelay.RetryAfter() < 2*time.Second {
-		t.Fatalf("retry-after lost: %v", err)
+	if !errors.As(err, &withDelay) || withDelay.RetryAfter() == nil || *withDelay.RetryAfter() <= 3*time.Second || *withDelay.RetryAfter() > 10*time.Second {
+		t.Fatalf("retry-after does not report pool recovery: %v", err)
 	}
 }
 

@@ -119,8 +119,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 
 	"internal/runtime/executor/cursor_executor.go": {1, "encodeConnectFrame copies the payload into a freshly allocated frame; the new buffer aliases no live gjson result"},
 	"internal/durablestate/encryption.go":          {2, "encryptEnvelope assembles nonce+ciphertext into a freshly allocated blob; only copies in, nothing aliases it"},
-
-	"sdk/cliproxy/auth/selector_weighted.go": {2, "shifts weightedPoolMember bookkeeping structs when inserting or removing members; no byte of any JSON payload is rewritten"},
+	"sdk/cliproxy/auth/selector_weighted.go":       {2, "shifts weightedPoolMember bookkeeping structs when inserting or removing members; no byte of any JSON payload is rewritten"},
 }
 
 // TestInPlaceByteWritesAreReviewed keeps the set of in-place byte writes small

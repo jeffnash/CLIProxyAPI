@@ -202,7 +202,6 @@ func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 
 	ctx = withRetryPolicyState(ctx)
-
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 
@@ -288,7 +287,6 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 
 	ctx = withRetryPolicyState(ctx)
-
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 

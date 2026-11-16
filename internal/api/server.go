@@ -31,7 +31,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/secretdlp"
-
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/wstunnel"
 
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
@@ -510,8 +509,6 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.secretDLP != nil {
 		s.secretDLP.StartDrain()
 	}
-
-	// Close the HTTP server immediately without graceful draining.
 
 	// Close the HTTP server. With a positive server.shutdown-timeout, drain
 	// in-flight requests for up to that many seconds first; otherwise close
