@@ -10,10 +10,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
-	requestmiddleware "github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 )
 
-func Middleware(svc *Service) gin.HandlerFunc {
+// Middleware inspects inbound request bodies for secrets. setLogTransform
+// installs a per-request response-log transform (provided by the caller so
+// this package does not depend on the API middleware package).
+func Middleware(svc *Service, setLogTransform func(c *gin.Context, fn func([]byte) []byte)) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if svc == nil || !svc.Enabled() || !shouldInspectRequest(c.Request) {
 			c.Next()
@@ -43,7 +45,7 @@ func Middleware(svc *Service) gin.HandlerFunc {
 
 		endDLPRequest := svc.BeginRequest()
 		defer endDLPRequest()
-		requestmiddleware.SetResponseLogTransform(c, func(body []byte) []byte {
+		setLogTransform(c, func(body []byte) []byte {
 			return svc.RedactForLog(c.Request.Context(), body)
 		})
 

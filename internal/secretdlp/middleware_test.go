@@ -29,7 +29,7 @@ func TestMiddlewarePreservesRequestBodyBeforeProviderSelection(t *testing.T) {
 
 	seenBody := make(chan []byte, 1)
 	router := gin.New()
-	router.Use(Middleware(svc))
+	router.Use(Middleware(svc, func(c *gin.Context, fn func([]byte) []byte) {}))
 	router.POST("/v1/chat/completions", func(c *gin.Context) {
 		body, errRead := io.ReadAll(c.Request.Body)
 		if errRead != nil {

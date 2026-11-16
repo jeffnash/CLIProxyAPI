@@ -3,7 +3,7 @@ module github.com/router-for-me/CLIProxyAPI/v8
 go 1.26.10
 
 require (
-	github.com/MoeForge/moego v0.1.0-alpha.1
+	github.com/MoeForge/moego v0.1.0-alpha.3
 	github.com/andybalholm/brotli v1.2.1
 	github.com/atotto/clipboard v0.1.4
 	github.com/betterleaks/betterleaks v1.6.1
@@ -48,8 +48,6 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.53.0
 )
-
-replace github.com/MoeForge/moego v0.1.0-alpha.1 => github.com/router-for-me/moego v0.1.2
 
 require (
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect
