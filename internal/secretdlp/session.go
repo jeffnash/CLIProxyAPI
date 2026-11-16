@@ -182,12 +182,16 @@ func (s *Session) redactSegmentValueLocked(seg Segment, findings []Finding, mapp
 	redacted := seg.Value
 	for _, f := range findings {
 		secret := strings.TrimSpace(f.Secret)
-		if secret == "" || !strings.Contains(redacted, secret) {
+		if secret == "" || !secretOccursOutsideDataURIs(redacted, secret) {
 			continue
 		}
 		placeholder := s.placeholderForSecretLocked(secret)
+		replaced, count := replaceSecretOutsideDataURIs(redacted, secret, placeholder)
+		if count == 0 {
+			continue
+		}
 		mappingsByPlaceholder[placeholder] = []byte(secret)
-		redacted = strings.ReplaceAll(redacted, secret, placeholder)
+		redacted = replaced
 	}
 	return redacted, redacted != seg.Value
 }
@@ -217,12 +221,16 @@ func (s *Session) redactNestedJSONStringValuesLocked(value string, findings []Fi
 		redacted := nested.Value
 		for _, f := range findings {
 			secret := strings.TrimSpace(f.Secret)
-			if secret == "" || !strings.Contains(redacted, secret) {
+			if secret == "" || !secretOccursOutsideDataURIs(redacted, secret) {
 				continue
 			}
 			placeholder := s.placeholderForSecretLocked(secret)
+			replaced, count := replaceSecretOutsideDataURIs(redacted, secret, placeholder)
+			if count == 0 {
+				continue
+			}
 			mappingsByPlaceholder[placeholder] = []byte(secret)
-			redacted = strings.ReplaceAll(redacted, secret, placeholder)
+			redacted = replaced
 		}
 		if redacted == nested.Value {
 			continue
@@ -260,12 +268,12 @@ func (s *Session) redactRawWithMappings(body []byte, findings []Finding) ([]byte
 			continue
 		}
 		secretBytes := []byte(secret)
-		if !hasSecretValueOccurrence(out, secretBytes) {
+		if !hasSecretValueOccurrenceOutsideDataURIs(out, secretBytes) {
 			continue
 		}
 		placeholder := s.placeholderForSecretLocked(secret)
 		var count int
-		out, count = replaceAllSecretValueCount(out, secretBytes, []byte(placeholder))
+		out, count = replaceAllSecretValueCountOutsideDataURIs(out, secretBytes, []byte(placeholder))
 		if count > 0 {
 			mappingsByPlaceholder[placeholder] = []byte(secret)
 		}

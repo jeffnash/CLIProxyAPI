@@ -56,6 +56,12 @@ func extractSegments(doc *jsonDocument, pack PathPack) []Segment {
 	}
 	segments := make([]Segment, 0, len(doc.Spans))
 	for _, span := range doc.Spans {
+		if isMediaPayloadPath(span.Path) || isMediaPayloadValue(span.Value) {
+			// Never scan media payload bytes: base64 noise trips secret
+			// detectors, and a placeholder spliced into it corrupts the
+			// payload irreversibly.
+			continue
+		}
 		kind, ok := pack.segmentKind(span.Path)
 		if !ok {
 			continue
