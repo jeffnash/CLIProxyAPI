@@ -3,9 +3,6 @@
 package watcher
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"os"
 	"reflect"
 	"strings"
 	"time"
@@ -63,7 +60,7 @@ func (w *Watcher) reloadConfigIfChanged() {
 	// marked as already loaded.
 	const maxReloadPasses = 10
 	for pass := 0; pass < maxReloadPasses; pass++ {
-		data, err := os.ReadFile(w.configPath)
+		data, err := config.ReadConfigFile(w.configPath)
 		if err != nil {
 			log.Errorf("failed to read config file for hash check: %v", err)
 			return
@@ -72,8 +69,7 @@ func (w *Watcher) reloadConfigIfChanged() {
 			log.Debugf("ignoring empty config file write event")
 			return
 		}
-		sum := sha256.Sum256(data)
-		newHash := hex.EncodeToString(sum[:])
+		newHash := config.ComputeSourceHash(data)
 
 		w.clientsMutex.RLock()
 		currentHash := w.lastConfigHash
@@ -98,14 +94,13 @@ func (w *Watcher) reloadConfigIfChanged() {
 		w.lastConfigHash = appliedHash
 		w.clientsMutex.Unlock()
 
-		updatedData, errRead := os.ReadFile(w.configPath)
+		updatedData, errRead := config.ReadConfigFile(w.configPath)
 		if errRead != nil {
 			log.WithError(errRead).Debug("failed to compute updated config hash after reload")
 			w.persistConfigAsync()
 			return
 		}
-		sumUpdated := sha256.Sum256(updatedData)
-		if hex.EncodeToString(sumUpdated[:]) != appliedHash {
+		if config.ComputeSourceHash(updatedData) != appliedHash {
 			continue
 		}
 		w.persistConfigAsync()

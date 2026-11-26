@@ -84,9 +84,6 @@ func (s *Service) evictFetchedModelCaches(filter map[string]bool) {
 	wants := func(provider string) bool {
 		return len(filter) == 0 || filter[provider]
 	}
-	if wants("copilot") {
-		executor.EvictAllCopilotModelCaches()
-	}
 	if wants("chutes") {
 		executor.EvictChutesModelCache()
 	}
@@ -95,7 +92,7 @@ func (s *Service) evictFetchedModelCaches(filter map[string]bool) {
 		return
 	}
 	for provider := range filter {
-		if provider == "copilot" || provider == "chutes" {
+		if provider == "chutes" {
 			continue
 		}
 		if s.isManagedProvider(provider) {
@@ -143,13 +140,6 @@ func (s *Service) refreshExpiredFetchedModels(ctx context.Context) {
 	for _, provider := range executor.EvictExpiredManagedProviderModelCache() {
 		if name := strings.ToLower(strings.TrimSpace(provider)); name != "" {
 			expired[name] = true
-		}
-	}
-	for _, authID := range executor.EvictExpiredCopilotModelCaches() {
-		if auth, ok := s.coreManager.GetByID(authID); ok && auth != nil {
-			if name := strings.ToLower(strings.TrimSpace(auth.Provider)); name != "" {
-				expired[name] = true
-			}
 		}
 	}
 	if executor.EvictExpiredChutesModelCache() {

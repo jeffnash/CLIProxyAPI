@@ -62,9 +62,6 @@ func StartServiceWithPluginHost(cfg *config.Config, configPath string, localPass
 		return err
 	}
 
-	// Background opt-in job (disabled unless COPILOT_HOT_TAKES_INTERVAL_MINS is set).
-	StartCopilotHotTakesLoop(runCtx, cfg, localPassword)
-
 	err = service.Run(runCtx)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Errorf("proxy service exited with error: %v", err)

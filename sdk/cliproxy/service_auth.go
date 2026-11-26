@@ -635,11 +635,15 @@ func (s *Service) completeModelRegistrationForAuthWithCache(ctx context.Context,
 			}
 		}
 	}
-	// NOTE: no ReconcileRegistryModelStates here. Reconciliation drops
-	// per-model runtime state for models outside the freshly registered
-	// set and re-derives auth status from it, which must not happen on the
-	// file-watcher add/update path: retries and cooldowns live in that
-	// state. Explicit refresh paths reconcile where a reset is intended.
+	// Reconciliation drops per-model runtime state for models outside the
+	// freshly registered set and re-derives auth status from it, which must
+	// not happen on the file-watcher add/update path for most providers:
+	// retries and cooldowns live in that state. Copilot is the exception:
+	// its catalog routes can be re-pointed by config (aliases, exclusions),
+	// and a cooldown must not follow a reused alias to a different model.
+	if strings.EqualFold(strings.TrimSpace(targetAuth.Provider), "copilot") {
+		s.reconcileRegisteredModelStates(ctx, targetAuth)
+	}
 
 	// Refresh the scheduler entry so that the auth's supportedModelSet is rebuilt
 	// from the now-populated global model registry. Without this, newly added auths

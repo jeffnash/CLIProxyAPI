@@ -8,7 +8,6 @@ package config
 import (
 	"strings"
 
-	copilotshared "github.com/router-for-me/CLIProxyAPI/v8/internal/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -159,35 +158,6 @@ type AmpUpstreamAPIKeyEntry struct {
 
 	// APIKeys are the client API keys (from top-level api-keys) that map to this upstream key.
 	APIKeys []string `yaml:"api-keys" json:"api-keys"`
-}
-
-// CopilotKey represents the configuration for GitHub Copilot API access.
-// Authentication is handled via device code OAuth flow, not API keys.
-type CopilotKey struct {
-	// AccountType is the Copilot subscription type (individual, business, enterprise).
-	// Defaults to "individual" if not specified.
-	AccountType string `yaml:"account-type" json:"account-type"`
-
-	// ProxyURL overrides the global proxy setting for Copilot requests if provided.
-	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
-
-	// HeaderProfile selects which Copilot client header profile to emulate.
-	// Supported values: "cli" (default), "vscode-chat".
-	HeaderProfile string `yaml:"header-profile,omitempty" json:"header-profile,omitempty"`
-
-	// CLIHeaderModels lists model IDs that should always use the "cli" header profile.
-	CLIHeaderModels []string `yaml:"cli-header-models,omitempty" json:"cli-header-models,omitempty"`
-
-	// VSCodeChatHeaderModels lists model IDs that should always use the "vscode-chat" header profile.
-	VSCodeChatHeaderModels []string `yaml:"vscode-chat-header-models,omitempty" json:"vscode-chat-header-models,omitempty"`
-
-	// AgentInitiatorPersist, when true, forces subsequent Copilot requests sharing the
-	// same prompt_cache_key to send X-Initiator=agent after the first call. Default false.
-	AgentInitiatorPersist bool `yaml:"agent-initiator-persist" json:"agent-initiator-persist"`
-
-	// ForceAgentCall, when true, forces every Copilot request to be treated as an agent call
-	// regardless of request payload (X-Initiator: agent). Default false.
-	ForceAgentCall bool `yaml:"force-agent-call" json:"force-agent-call"`
 }
 
 // GrokKey represents the configuration for Grok (X.AI) API access.
@@ -517,39 +487,6 @@ func cloneStringSlice(in []string) []string {
 	out := make([]string, len(in))
 	copy(out, in)
 	return out
-}
-
-// SanitizeCopilotKeys normalizes Copilot configurations.
-// It sets default account type and trims whitespace.
-func (cfg *Config) SanitizeCopilotKeys() {
-	if cfg == nil || len(cfg.CopilotKey) == 0 {
-		return
-	}
-	for i := range cfg.CopilotKey {
-		entry := &cfg.CopilotKey[i]
-		entry.AccountType = strings.TrimSpace(strings.ToLower(entry.AccountType))
-		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
-		validation := copilotshared.ValidateAccountType(entry.AccountType)
-		if validation.Valid {
-			entry.AccountType = string(validation.AccountType)
-		} else {
-			entry.AccountType = string(copilotshared.DefaultAccountType)
-		}
-
-		// Normalize header profile (empty string means use per-model detection)
-		entry.HeaderProfile = strings.TrimSpace(strings.ToLower(entry.HeaderProfile))
-		if entry.HeaderProfile != "" && entry.HeaderProfile != "cli" && entry.HeaderProfile != "vscode-chat" {
-			entry.HeaderProfile = "" // Invalid value, reset to default behavior
-		}
-
-		// Trim whitespace from model lists
-		for j := range entry.CLIHeaderModels {
-			entry.CLIHeaderModels[j] = strings.TrimSpace(entry.CLIHeaderModels[j])
-		}
-		for j := range entry.VSCodeChatHeaderModels {
-			entry.VSCodeChatHeaderModels[j] = strings.TrimSpace(entry.VSCodeChatHeaderModels[j])
-		}
-	}
 }
 
 // SanitizeGrokKeys normalizes Grok configurations.

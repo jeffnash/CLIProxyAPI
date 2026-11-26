@@ -1,11 +1,13 @@
 package interactions_test
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/regexp"
 )
 
 func TestInteractionsTranslatorsDoNotImportGeminiTranslators(t *testing.T) {
@@ -31,7 +33,17 @@ func TestInteractionsTranslatorsDoNotImportGeminiTranslators(t *testing.T) {
 			if errRead != nil {
 				return errRead
 			}
-			if forbidden.Match(data) {
+			// The Antigravity Interactions translator shares request
+			// normalization with its own Antigravity package; that is a
+			// same-provider helper, not a Gemini protocol translator.
+			violating := false
+			for _, match := range forbidden.FindAll(data, -1) {
+				if strings.Contains(scanDir, "/antigravity/") && bytes.Contains(match, []byte("/internal/translator/antigravity/gemini\"")) {
+					continue
+				}
+				violating = true
+			}
+			if violating {
 				rel, errRel := filepath.Rel(repoRoot, path)
 				if errRel != nil {
 					rel = path

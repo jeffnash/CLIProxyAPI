@@ -13,6 +13,11 @@ func TestApplyChutesModelPriority_RetainsPrefixedAliases(t *testing.T) {
 	reg := registry.GetGlobalRegistry()
 	reg.RegisterClient("other-client", "other", []*registry.ModelInfo{{ID: "m1"}})
 	reg.RegisterClient("chutes-client", "chutes", []*registry.ModelInfo{{ID: "m1"}, {ID: registry.ChutesModelPrefix + "m1"}})
+	// The registry is process-global; leaked clients pollute later model listings.
+	t.Cleanup(func() {
+		reg.UnregisterClient("other-client")
+		reg.UnregisterClient("chutes-client")
+	})
 
 	store := sdkAuth.GetTokenStore()
 	mgr := coreauth.NewManager(store, &coreauth.RoundRobinSelector{}, nil)

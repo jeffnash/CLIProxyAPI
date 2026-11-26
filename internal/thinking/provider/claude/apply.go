@@ -129,6 +129,8 @@ func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, model
 	}
 }
 
+// deleteClaudeThinkingControlsDoc removes thinking controls so the upstream
+// model's own defaults apply.
 func deleteClaudeThinkingControlsDoc(doc *ojson.Doc) {
 	_ = doc.Delete("thinking")
 	_ = util.DeleteJSONDocIfExists(doc, "output_config.effort")
@@ -137,10 +139,6 @@ func deleteClaudeThinkingControlsDoc(doc *ojson.Doc) {
 	}
 }
 
-// disableThinking turns thinking off with the type the model accepts. Most Claude
-// models take "disabled"; claude-sonnet-5-5 rejects it and needs "between_tools".
-// Neither type accepts extra thinking fields (budget_tokens, display, block_binding),
-// and between_tools only accepts effort high or below, so effort is left to the
 func disableThinkingDoc(doc *ojson.Doc, modelInfo *registry.ModelInfo) {
 	disableType := "disabled"
 	if modelInfo != nil && modelInfo.Thinking != nil && modelInfo.Thinking.DisableType != "" {
@@ -173,7 +171,8 @@ func (a *Applier) normalizeClaudeBudgetDoc(doc *ojson.Doc, budgetTokens int, mod
 	if modelInfo != nil && modelInfo.Thinking != nil {
 		minBudget = modelInfo.Thinking.Min
 	}
-	if minBudget > 0 && adjustedBudget > 0 && adjustedBudget < minBudget {
+	if minBudget > 0 && adjustedBudget >= 0 && adjustedBudget < minBudget {
+		disableThinkingDoc(doc, modelInfo)
 		return
 	}
 

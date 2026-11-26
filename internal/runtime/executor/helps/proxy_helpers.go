@@ -3,6 +3,7 @@ package helps
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -19,7 +20,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/net/proxy"
 )
 
 var (
@@ -823,7 +823,12 @@ func effectiveProxyURL(ctx context.Context, cfg *config.Config, auth *cliproxyau
 }
 
 // buildProxyTransport creates an HTTP transport configured for the given proxy URL.
-// It supports SOCKS5, HTTP, and HTTPS proxy protocols.
+// It supports SOCKS5 (socks5/socks5h), HTTP, and HTTPS proxies.
+//
+// The transport comes from proxyutil.BuildHTTPTransport, so it inherits
+// net/http's defaults (HTTP/2, TLS handshake timeout, shared TLS config), dials
+// SOCKS5 with the request context so cancellation closes the proxy connection,
+// and keeps TCP keepalive. This function only layers NO_PROXY bypass on top.
 //
 // Parameters:
 //   - proxyURL: The proxy URL string (e.g., "socks5://user:pass@host:port", "http://host:port")
@@ -842,69 +847,86 @@ func buildProxyTransport(proxyURL string, noProxyList []string, service string) 
 		log.Errorf("%v", errParse)
 		return nil
 	}
-	switch setting.Mode {
-	case proxyutil.ModeDirect:
-		return proxyutil.NewDirectTransport()
-	case proxyutil.ModeProxy:
-	default:
+	if setting.Mode != proxyutil.ModeDirect && setting.Mode != proxyutil.ModeProxy {
 		return nil
 	}
+	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
+	if errBuild != nil {
+		log.Errorf("%v", errBuild)
+		return nil
+	}
+	if transport == nil || setting.Mode == proxyutil.ModeDirect || len(noProxyList) == 0 {
+		return transport
+	}
 
-	var transport *http.Transport
+	logBypass := func(host string) {
+		logProxyOnce(
+			fmt.Sprintf("proxy.bypass.%s.%s", strings.ToLower(strings.TrimSpace(service)), strings.ToLower(strings.TrimSpace(host))),
+			"proxy: service=%s bypass host=%s reason=NO_PROXY",
+			service,
+			host,
+		)
+	}
 
-	// Handle different proxy schemes
-	if setting.URL.Scheme == "socks5" {
-		// Configure SOCKS5 proxy with optional authentication
-		var proxyAuth *proxy.Auth
-		if setting.URL.User != nil {
-			username := setting.URL.User.Username()
-			password, _ := setting.URL.User.Password()
-			proxyAuth = &proxy.Auth{User: username, Password: password}
+	switch setting.URL.Scheme {
+	case "socks5", "socks5h":
+		// SOCKS5 has no Proxy func: apply NO_PROXY at dial time (addr is host:port).
+		proxied := transport.DialContext
+		direct := &net.Dialer{KeepAlive: proxyPoolKeepAlivePeriod}
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if shouldBypassProxy(addr, noProxyList) {
+				logBypass(addr)
+				return direct.DialContext(ctx, network, addr)
+			}
+			return proxied(ctx, network, addr)
 		}
-		dialer, errSOCKS5 := proxy.SOCKS5("tcp", setting.URL.Host, proxyAuth, proxy.Direct)
-		if errSOCKS5 != nil {
-			log.Errorf("create SOCKS5 dialer failed: %v", errSOCKS5)
-			return nil
-		}
-		// Set up a custom transport using the SOCKS5 dialer
-		direct := &net.Dialer{}
-		transport = &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				// addr is host:port; apply NO_PROXY at dial time.
-				if shouldBypassProxy(addr, noProxyList) {
-					logProxyOnce(
-						fmt.Sprintf("proxy.bypass.%s.%s", strings.ToLower(strings.TrimSpace(service)), strings.ToLower(strings.TrimSpace(addr))),
-						"proxy: service=%s bypass host=%s reason=NO_PROXY",
-						service,
-						addr,
-					)
-					return direct.DialContext(ctx, network, addr)
+	case "http", "https":
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil {
+				host := req.URL.Hostname()
+				if shouldBypassProxy(host, noProxyList) {
+					logBypass(host)
+					return nil, nil
 				}
-				return dialer.Dial(network, addr)
-			},
+			}
+			return setting.URL, nil
 		}
-	} else if setting.URL.Scheme == "http" || setting.URL.Scheme == "https" {
-		// Configure HTTP or HTTPS proxy with NO_PROXY bypass support.
-		transport = &http.Transport{
-			Proxy: func(req *http.Request) (*url.URL, error) {
-				if req != nil && req.URL != nil {
-					host := req.URL.Hostname()
-					if shouldBypassProxy(host, noProxyList) {
-						logProxyOnce(
-							fmt.Sprintf("proxy.bypass.%s.%s", strings.ToLower(strings.TrimSpace(service)), strings.ToLower(strings.TrimSpace(host))),
-							"proxy: service=%s bypass host=%s reason=NO_PROXY",
-							service,
-							host,
-						)
-						return nil, nil
+		if setting.URL.Scheme == "https" && transport.DialTLSContext != nil {
+			// The HTTPS-proxy TLS dialer is only valid for the proxy itself. A
+			// bypassed https target is dialed through it too (net/http uses the
+			// custom TLS dialer for any https connection), so route those to a
+			// standard TLS dial against the target instead.
+			proxyTLS := transport.DialTLSContext
+			proxyAddr := httpsProxyDialAddr(setting.URL)
+			transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == proxyAddr {
+					return proxyTLS(ctx, network, addr)
+				}
+				var tlsConfig *tls.Config
+				if transport.TLSClientConfig != nil {
+					tlsConfig = transport.TLSClientConfig.Clone()
+				} else {
+					tlsConfig = &tls.Config{}
+				}
+				if tlsConfig.ServerName == "" {
+					if host, _, errSplit := net.SplitHostPort(addr); errSplit == nil {
+						tlsConfig.ServerName = host
 					}
 				}
-				return setting.URL, nil
-			},
+				tlsConfig.NextProtos = []string{"http/1.1"}
+				dialer := &tls.Dialer{NetDialer: &net.Dialer{KeepAlive: proxyPoolKeepAlivePeriod}, Config: tlsConfig}
+				return dialer.DialContext(ctx, network, addr)
+			}
 		}
-	} else {
-		log.Errorf("unsupported proxy scheme: %s", setting.URL.Scheme)
-		return nil
 	}
 	return transport
+}
+
+// httpsProxyDialAddr is the host:port net/http dials for an HTTPS proxy URL.
+func httpsProxyDialAddr(proxyURL *url.URL) string {
+	port := proxyURL.Port()
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(proxyURL.Hostname(), port)
 }

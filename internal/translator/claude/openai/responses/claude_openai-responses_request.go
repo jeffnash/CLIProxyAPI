@@ -5,15 +5,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	applypatch "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/apply-patch"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -76,6 +80,7 @@ func ConvertOpenAIResponsesRequestToClaudeWithCompatContext(ctx context.Context,
 func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string, inputRawJSON []byte, stream, preserveEmptyThinkingBlocks, toolSearch bool) ([]byte, error) {
 	rawJSON := normalizeCodexAgentMessages(inputRawJSON)
 	var drops common.UserTurnDrops
+	var toolOutputErr error
 
 	userID := common.DeriveClaudeUserID(rawJSON)
 	if userID == "" {
@@ -227,15 +232,26 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	}
 
 	names := buildClaudeToolNames(root, toolSearch)
+	allDescriptors := responsesToolDescriptors(root, toolSearch)
 	winners := responsesToolWinners(root, toolSearch)
 	// Native tool search declares discovered tools as deferred and replays
 	// search results as tool_reference blocks, which keeps the cached prefix.
-	nativeToolSearch := responsesClientToolSearchWins(responsesToolDescriptors(root, toolSearch))
+	nativeToolSearch := responsesClientToolSearchWins(allDescriptors)
+	// Resolve allowed_tools before input processing so historical
+	// tool_search_output tool_reference blocks and final tools[] use the exact
+	// same allowed tool set.
+	allowedToolsActive, allowedToolsMode, allowedToolsModeValid, allowedWinners := resolveResponsesAllowedToolsFilter(root, winners, toolSearch)
+	if allowedToolsActive {
+		winners = allowedWinners
+	}
 
 	// input array processing
 	var pendingRole string
 	var pendingParts [][]byte
 	var pendingToolUseParts [][]byte
+	// Claude response origin of the trailing thinking block in pendingParts.
+	var pendingThinkingResponseID string
+	pendingThinkingBlockIndex := -1
 	var turnHasEmptyWebSearchResult bool
 	// Anthropic accepts a role=system turn only after a user message and before
 	// an assistant message or the end of messages. Mid-session system items are
@@ -296,6 +312,8 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		pendingRole = ""
 		pendingParts = nil
 		pendingToolUseParts = nil
+		pendingThinkingResponseID = ""
+		pendingThinkingBlockIndex = -1
 	}
 	appendParts := func(role string, parts ...[]byte) {
 		if role == "" || len(parts) == 0 {
@@ -306,6 +324,8 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		}
 		pendingRole = role
 		pendingParts = append(pendingParts, parts...)
+		pendingThinkingResponseID = ""
+		pendingThinkingBlockIndex = -1
 	}
 	appendToolUse := func(toolUse []byte) {
 		if len(toolUse) == 0 {
@@ -317,7 +337,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		pendingRole = "assistant"
 		pendingToolUseParts = append(pendingToolUseParts, toolUse)
 	}
-	appendReasoning := func(reasoningPart []byte) {
+	appendReasoning := func(reasoningPart []byte, responseID string, blockIndex int, hasOrigin bool) {
 		if len(reasoningPart) == 0 {
 			return
 		}
@@ -331,17 +351,36 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		if len(pendingToolUseParts) > 0 {
 			pendingParts = append(pendingParts, pendingToolUseParts...)
 			pendingToolUseParts = nil
+			pendingThinkingResponseID = ""
+			pendingThinkingBlockIndex = -1
 		}
 
+		// Adjacent thinking blocks from different responses are rejected by
+		// Anthropic, so only the latest is kept. Blocks from the same response
+		// in ascending block index order, such as a reasoning block followed by
+		// a progress-update block, are replayed unchanged as Anthropic requires.
 		currentType := ojson.GetBytesNoCopy(reasoningPart, "type").String()
-		if currentType == "thinking" && len(pendingParts) > 0 {
-			lastIdx := len(pendingParts) - 1
-			if ojson.GetBytesNoCopy(pendingParts[lastIdx], "type").String() == "thinking" {
-				pendingParts[lastIdx] = reasoningPart
+		sameResponse := hasOrigin && responseID == pendingThinkingResponseID
+		if currentType == "thinking" {
+			if sameResponse && blockIndex == pendingThinkingBlockIndex && len(pendingParts) > 0 && ojson.GetBytesNoCopy(pendingParts[len(pendingParts)-1], "type").String() == "thinking" {
+				// Replaying the same trailing block index replaces only that block.
+				pendingParts[len(pendingParts)-1] = reasoningPart
 				return
+			}
+			if !(sameResponse && blockIndex > pendingThinkingBlockIndex) {
+				for len(pendingParts) > 0 && ojson.GetBytesNoCopy(pendingParts[len(pendingParts)-1], "type").String() == "thinking" {
+					pendingParts = pendingParts[:len(pendingParts)-1]
+				}
 			}
 		}
 		pendingParts = append(pendingParts, reasoningPart)
+		if currentType == "thinking" && hasOrigin {
+			pendingThinkingResponseID = responseID
+			pendingThinkingBlockIndex = blockIndex
+		} else {
+			pendingThinkingResponseID = ""
+			pendingThinkingBlockIndex = -1
+		}
 	}
 
 	var inputItems []ojson.Result
@@ -470,24 +509,8 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 							}
 						}
 					case "input_file":
-						fileData := part.Get("file_data").String()
-						if fileData != "" {
-							mediaType := "application/octet-stream"
-							data := fileData
-							if strings.HasPrefix(fileData, "data:") {
-								trimmed := strings.TrimPrefix(fileData, "data:")
-								mediaAndData := strings.SplitN(trimmed, ";base64,", 2)
-								if len(mediaAndData) == 2 {
-									if mediaAndData[0] != "" {
-										mediaType = mediaAndData[0]
-									}
-									data = mediaAndData[1]
-								}
-							}
-							cpDoc := ojson.NewDoc([]byte(`{"type":"document","source":{"type":"base64","media_type":"","data":""}}`))
-							_ = cpDoc.Set("source.media_type", mediaType)
-							_ = cpDoc.Set("source.data", data)
-							contentPart := common.AttachCacheControl(cpDoc.Bytes(), part)
+						if contentPart, ok := convertResponsesInputFileToClaude(part); ok {
+							contentPart = common.AttachCacheControl(contentPart, part)
 							partsJSON = append(partsJSON, contentPart)
 							if role == "" {
 								role = "user"
@@ -549,7 +572,8 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			}
 
 		case "reasoning":
-			appendReasoning(convertResponsesReasoningToClaudeThinking(item, preserveEmptyThinkingBlocks))
+			responseID, blockIndex, hasOrigin := parseClaudeReasoningItemID(item.Get("id").String())
+			appendReasoning(convertResponsesReasoningToClaudeThinking(item, preserveEmptyThinkingBlocks), responseID, blockIndex, hasOrigin)
 
 		case "function_call", "custom_tool_call":
 			// Map to assistant tool_use. Freeform custom input is wrapped in an
@@ -610,7 +634,11 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			// decided on the raw id so two distinct ids that sanitize to the
 			// same Claude id are not mistaken for the same call.
 			if _, paired := emittedRawToolUses[rawID]; rawID == "" || !paired {
-				appendParts("user", convertResponsesStandaloneToolOutputToClaudeText(output)...)
+				standaloneParts, errStandalone := convertResponsesStandaloneToolOutputToClaudeText(outputItem, output)
+				if errStandalone != nil && toolOutputErr == nil {
+					toolOutputErr = errStandalone
+				}
+				appendParts("user", standaloneParts...)
 				turnHasEmptyWebSearchResult = false
 				continue
 			}
@@ -623,7 +651,16 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			if strings.EqualFold(strings.TrimSpace(outputItem.Get("status").String()), "incomplete") {
 				_ = toolResultDoc.Set("is_error", true)
 			}
-			applyResponsesToolResultContentDoc(toolResultDoc, output)
+			partCacheSource, errToolResult := applyResponsesToolResultContentDoc(toolResultDoc, output)
+			if errToolResult != nil && toolOutputErr == nil {
+				toolOutputErr = errToolResult
+			}
+			// Anthropic rejects cache_control inside tool_result.content, so
+			// hoist the last valid part-level marker (or fall back to
+			// outputItem) onto the outer tool_result block.
+			if !attachClaudeCacheControlDoc(toolResultDoc, partCacheSource) {
+				attachClaudeCacheControlDoc(toolResultDoc, outputItem)
+			}
 
 			appendParts("user", toolResultDoc.Bytes())
 
@@ -737,7 +774,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	// The deferred anchor goes between declared and discovered tools, so each
 	// discovery only appends to tools[].
 	anchorIndex := -1
-	for _, descriptor := range responsesToolDescriptors(root, toolSearch) {
+	for _, descriptor := range allDescriptors {
 		winner, ok := winners[descriptor.name]
 		if !ok || winner.order != descriptor.order {
 			continue
@@ -764,7 +801,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		}
 		toolItems = append(toolItems, tJSON)
 	}
-	if nativeToolSearch {
+	if nativeToolSearch && (!allowedToolsActive || anchorIndex >= 0) {
 		if anchorIndex < 0 {
 			anchorIndex = len(toolItems)
 		}
@@ -780,15 +817,19 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	// Map tool_choice similar to Chat Completions translator (optional in docs, safe to handle)
 	toolChoiceNone := false
 	forcedToolFilteredOut := false
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
+	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() && toolChoice.Type != ojson.Null {
 		switch toolChoice.Type {
 		case ojson.String:
 			switch toolChoice.String() {
 			case "auto":
-				_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+				}
 			case "none":
-				// Leave unset; implies no tools
 				toolChoiceNone = true
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+				}
 			case "required":
 				if len(includedToolNames) > 0 {
 					_ = outDoc.SetRaw("tool_choice", `{"type":"any"}`)
@@ -798,9 +839,32 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			}
 		case ojson.JSON:
 			choiceType := strings.TrimSpace(toolChoice.Get("type").String())
-			if choiceType == "none" {
+			switch choiceType {
+			case "none":
 				toolChoiceNone = true
-			} else if choiceType == "function" || choiceType == "custom" {
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+				}
+			case "auto":
+				if len(toolItems) > 0 {
+					_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+				}
+			case "allowed_tools":
+				if !allowedToolsModeValid || len(toolItems) == 0 {
+					// Fail closed when allowed_tools has an unknown mode or no matching tools.
+					toolChoiceNone = true
+				} else {
+					switch allowedToolsMode {
+					case "none":
+						toolChoiceNone = true
+						_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+					case "required", "any":
+						_ = outDoc.SetRaw("tool_choice", `{"type":"any"}`)
+					default:
+						_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+					}
+				}
+			case "function", "custom":
 				fn := toolChoice.Get("function.name").String()
 				if fn == "" {
 					fn = toolChoice.Get("custom.name").String()
@@ -828,9 +892,11 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 				} else {
 					forcedToolFilteredOut = true
 				}
-			} else if choiceType != "" && choiceType != "auto" {
-				if _, ok := includedToolNames[choiceType]; !ok {
-					forcedToolFilteredOut = true
+			default:
+				if choiceType != "" {
+					if _, ok := includedToolNames[choiceType]; !ok {
+						forcedToolFilteredOut = true
+					}
 				}
 			}
 		default:
@@ -852,7 +918,10 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		}
 	}
 
-	return thinking.ApplyTranslatedSummaryToClaude(outDoc.Bytes(), rawJSON, "openai-response", modelName), drops.Err()
+	if errDrops := drops.Err(); errDrops != nil {
+		return thinking.ApplyTranslatedSummaryToClaude(outDoc.Bytes(), rawJSON, "openai-response", modelName), errDrops
+	}
+	return thinking.ApplyTranslatedSummaryToClaude(outDoc.Bytes(), rawJSON, "openai-response", modelName), toolOutputErr
 }
 
 func defaultClaudeResponsesMaxTokensForModel(modelName string) int {
@@ -967,27 +1036,28 @@ func responsesSystemItemToClaudeBlocks(item ojson.Result) [][]byte {
 	return blocks
 }
 
-func attachClaudeCacheControlDoc(doc *ojson.Doc, src ojson.Result) {
-	if doc == nil {
-		return
-	}
+func hasValidClaudeCacheControl(src ojson.Result) bool {
 	cc := src.Get("cache_control")
 	if !cc.Exists() || cc.Type == ojson.Null || !cc.IsObject() {
-		return
+		return false
 	}
 	typ := cc.Get("type")
-	if typ.Type != ojson.String || typ.String() != "ephemeral" {
-		return
+	return typ.Type == ojson.String && typ.String() == "ephemeral"
+}
+
+func attachClaudeCacheControlDoc(doc *ojson.Doc, src ojson.Result) bool {
+	if doc == nil || !hasValidClaudeCacheControl(src) {
+		return false
 	}
 	switch doc.Get("type").String() {
 	case "thinking", "redacted_thinking":
-		return
+		return false
 	case "text":
 		if strings.TrimSpace(doc.Get("text").String()) == "" {
-			return
+			return false
 		}
 	}
-	_ = doc.SetRaw("cache_control", cc.Raw)
+	return doc.SetRaw("cache_control", src.Get("cache_control").Raw) == nil
 }
 
 // isResponsesMessageItem reports whether an input item is a message, which is
@@ -1208,6 +1278,38 @@ func responsesReasoningSummaryText(item ojson.Result) string {
 	return builder.String()
 }
 
+// parseClaudeReasoningItemID extracts the Claude response ID and content block
+// index from a reasoning item id formatted as rs_<response id>_<block index>
+// by the Claude -> Responses translator. Other ids return ok=false.
+func parseClaudeReasoningItemID(itemID string) (string, int, bool) {
+	rest, ok := strings.CutPrefix(itemID, "rs_")
+	if !ok {
+		return "", -1, false
+	}
+	sep := strings.LastIndexByte(rest, '_')
+	if sep <= 0 {
+		return "", -1, false
+	}
+	responseID := rest[:sep]
+	if strings.TrimSpace(responseID) == "" {
+		return "", -1, false
+	}
+	indexStr := rest[sep+1:]
+	if indexStr == "" {
+		return "", -1, false
+	}
+	for i := 0; i < len(indexStr); i++ {
+		if indexStr[i] < '0' || indexStr[i] > '9' {
+			return "", -1, false
+		}
+	}
+	blockIndex, errAtoi := strconv.Atoi(indexStr)
+	if errAtoi != nil {
+		return "", -1, false
+	}
+	return responseID, blockIndex, true
+}
+
 // responsesRedactedThinkingData reports whether encrypted_content carries an
 // Anthropic redacted_thinking payload and returns that payload.
 func responsesRedactedThinkingData(encryptedContent string) (string, bool) {
@@ -1268,48 +1370,102 @@ func claudeThinkingSeparatorForToolUse(parts [][]byte) []byte {
 	return nil
 }
 
-func applyResponsesToolResultContentDoc(toolResultDoc *ojson.Doc, output ojson.Result) {
-	if output.Exists() && output.IsArray() {
+func isResponsesStructuredToolOutputPart(part ojson.Result) bool {
+	if !part.IsObject() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(part.Get("type").String())) {
+	case "input_text", "output_text", "input_image", "input_file", "file", "input_audio", "audio", "input_video", "video":
+		return true
+	case "text":
+		return part.Get("text").Type == ojson.String
+	default:
+		return false
+	}
+}
+
+func unsupportedResponsesToolPartType(part ojson.Result) string {
+	ptype := strings.TrimSpace(part.Get("type").String())
+	switch strings.ToLower(ptype) {
+	case "input_file", "file", "input_audio", "audio", "input_video", "video", "input_image":
+		return ptype
+	default:
+		return ""
+	}
+}
+
+func responsesToolOutputItems(output ojson.Result) ([]ojson.Result, bool) {
+	if !output.Exists() {
+		return nil, false
+	}
+	if output.IsArray() {
+		return output.Array(), true
+	}
+	if isResponsesStructuredToolOutputPart(output) {
+		return []ojson.Result{output}, true
+	}
+	return nil, false
+}
+
+func applyResponsesToolResultContentDoc(toolResultDoc *ojson.Doc, output ojson.Result) (ojson.Result, error) {
+	if items, ok := responsesToolOutputItems(output); ok {
 		var partsJSON [][]byte
 		hasImage := false
 		hasFile := false
 		droppedEmptyPart := false
-		output.ForEach(func(_, part ojson.Result) bool {
-			if partJSON := convertResponsesContentPartToClaude(part); len(partJSON) > 0 {
-				if !contentPartHasVisibleContent(partJSON) {
-					droppedEmptyPart = true
-					return true
+		var unsupportedType string
+		var lastPartCacheSource ojson.Result
+		for _, part := range items {
+			partJSON := convertResponsesContentPartToClaude(part)
+			if len(partJSON) == 0 {
+				if unsupportedType == "" {
+					unsupportedType = unsupportedResponsesToolPartType(part)
 				}
-				partsJSON = append(partsJSON, partJSON)
-				partType := util.ParseGJSONBytesNoCopy(partJSON).Get("type").String()
-				if partType == "image" {
-					hasImage = true
-				}
-				if partType == "document" {
-					hasFile = true
-				}
+				continue
 			}
-			return true
-		})
+			if hasValidClaudeCacheControl(part) {
+				lastPartCacheSource = part
+			}
+			if !contentPartHasVisibleContent(partJSON) {
+				droppedEmptyPart = true
+				continue
+			}
+			partsJSON = append(partsJSON, partJSON)
+			partType := util.ParseGJSONBytesNoCopy(partJSON).Get("type").String()
+			if partType == "image" {
+				hasImage = true
+			}
+			if partType == "document" {
+				hasFile = true
+			}
+		}
+		if unsupportedType != "" {
+			return ojson.Result{}, &common.UnsupportedPartError{Type: unsupportedType}
+		}
 		if len(partsJSON) == 0 {
 			if droppedEmptyPart {
 				_ = toolResultDoc.Set("content", "")
-				return
+				return lastPartCacheSource, nil
 			}
-			_ = toolResultDoc.Set("content", output.Raw)
-			return
+			if output.IsArray() {
+				_ = toolResultDoc.Set("content", output.Raw)
+			} else {
+				_ = toolResultDoc.Set("content", output.String())
+			}
+			return lastPartCacheSource, nil
 		}
 		if len(partsJSON) == 1 && !hasImage && !hasFile {
 			textPart := util.ParseGJSONBytesNoCopy(partsJSON[0])
 			if textPart.Get("type").String() == "text" {
 				_ = toolResultDoc.Set("content", textPart.Get("text").String())
-				return
+				return lastPartCacheSource, nil
 			}
 		}
 		_ = toolResultDoc.SetRawBytes("content", common.JoinRawArray(partsJSON))
-		return
+		return lastPartCacheSource, nil
 	}
 	_ = toolResultDoc.Set("content", output.String())
+	return ojson.Result{}, nil
 }
 
 // claudeMessageInvariantProblems reports shapes Anthropic rejects. It only
@@ -1507,14 +1663,21 @@ func normalizeClaudeToolResultMessage(msg []byte, answeredIDs map[string]struct{
 			if _, ok := answeredIDs[block.Get("tool_use_id").String()]; !ok {
 				changed = true
 				seenOther = true
-				if textParts := toolResultTextParts(block); len(textParts) > 0 {
-					otherParts = append(otherParts, textParts...)
-				} else {
+				foldedParts := toolResultTextParts(block)
+				if len(foldedParts) == 0 {
 					// An empty orphan result folds to nothing, so keep an
 					// explicit marker instead of producing an empty user
 					// message that Anthropic also rejects.
-					otherParts = append(otherParts, []byte(`{"type":"text","text":"Tool result was empty."}`))
+					foldedParts = [][]byte{[]byte(`{"type":"text","text":"Tool result was empty."}`)}
 				}
+				if block.Get("cache_control").Exists() {
+					lastIdx := len(foldedParts) - 1
+					lastDoc := ojson.NewDoc(foldedParts[lastIdx])
+					if !lastDoc.Get("cache_control").Exists() && attachClaudeCacheControlDoc(lastDoc, block) {
+						foldedParts[lastIdx] = lastDoc.Bytes()
+					}
+				}
+				otherParts = append(otherParts, foldedParts...)
 				return true
 			}
 			resultParts = append(resultParts, raw)
@@ -1574,35 +1737,67 @@ func toolResultTextParts(block ojson.Result) [][]byte {
 
 // convertResponsesStandaloneToolOutputToClaudeText renders a tool output that
 // has no matching tool_use as ordinary user content blocks.
-func convertResponsesStandaloneToolOutputToClaudeText(output ojson.Result) [][]byte {
-	if output.Exists() && output.IsArray() {
-		var partsJSON [][]byte
-		output.ForEach(func(_, part ojson.Result) bool {
-			if partJSON := convertResponsesContentPartToClaude(part); len(partJSON) > 0 {
-				// Drop empty text parts so a mixed array never emits blocks
-				// Anthropic rejects; images and documents always count.
-				if !contentPartHasVisibleContent(partJSON) {
-					return true
+func convertResponsesStandaloneToolOutputToClaudeText(outputItem, output ojson.Result) ([][]byte, error) {
+	var droppedPartCacheSource ojson.Result
+	if items, ok := responsesToolOutputItems(output); ok {
+		var partDocs []*ojson.Doc
+		var unsupportedType string
+		for _, part := range items {
+			partJSON := convertResponsesContentPartToClaude(part)
+			if len(partJSON) == 0 {
+				if unsupportedType == "" {
+					unsupportedType = unsupportedResponsesToolPartType(part)
 				}
-				partsJSON = append(partsJSON, partJSON)
+				continue
 			}
-			return true
-		})
-		if len(partsJSON) > 0 {
-			return partsJSON
+			// Drop empty text parts so a mixed array never emits blocks
+			// Anthropic rejects; images and documents always count.
+			if !contentPartHasVisibleContent(partJSON) {
+				if len(partDocs) > 0 {
+					prevDoc := partDocs[len(partDocs)-1]
+					if !prevDoc.Get("cache_control").Exists() {
+						attachClaudeCacheControlDoc(prevDoc, part)
+					}
+				} else if hasValidClaudeCacheControl(part) {
+					droppedPartCacheSource = part
+				}
+				continue
+			}
+			partDoc := ojson.NewDoc(partJSON)
+			attachClaudeCacheControlDoc(partDoc, part)
+			partDocs = append(partDocs, partDoc)
+		}
+		if unsupportedType != "" {
+			return nil, &common.UnsupportedPartError{Type: unsupportedType}
+		}
+		if len(partDocs) > 0 {
+			lastDoc := partDocs[len(partDocs)-1]
+			if !lastDoc.Get("cache_control").Exists() {
+				attachClaudeCacheControlDoc(lastDoc, outputItem)
+			}
+			partsJSON := make([][]byte, len(partDocs))
+			for i, doc := range partDocs {
+				partsJSON[i] = doc.Bytes()
+			}
+			return partsJSON, nil
 		}
 	}
 	text := output.String()
-	if output.IsArray() || strings.TrimSpace(text) == "" {
+	if output.IsArray() || isResponsesStructuredToolOutputPart(output) || strings.TrimSpace(text) == "" {
 		// An empty standalone output still needs a block so the user message
 		// it joins never degenerates to an empty content array. The IsArray
 		// guard keeps the raw array dump from leaking in as literal text when
 		// every converted part was empty.
-		return [][]byte{[]byte(`{"type":"text","text":"Tool result was empty."}`)}
+		fallbackDoc := ojson.NewDoc([]byte(`{"type":"text","text":"Tool result was empty."}`))
+		if !attachClaudeCacheControlDoc(fallbackDoc, droppedPartCacheSource) {
+			attachClaudeCacheControlDoc(fallbackDoc, outputItem)
+		}
+		return [][]byte{fallbackDoc.Bytes()}, nil
 	}
-	contentPart := []byte(`{"type":"text","text":""}`)
-	contentPart, _ = ojson.SetBytes(contentPart, "text", text)
-	return [][]byte{contentPart}
+	contentDoc := ojson.NewDoc([]byte(`{"type":"text","text":""}`))
+	_ = contentDoc.Set("text", text)
+	attachClaudeCacheControlDoc(contentDoc, outputItem)
+	return [][]byte{contentDoc.Bytes()}, nil
 }
 
 // contentPartHasVisibleContent reports whether a converted Claude content
@@ -1620,7 +1815,7 @@ func contentPartHasVisibleContent(part []byte) bool {
 func convertResponsesContentPartToClaude(part ojson.Result) []byte {
 	ptype := part.Get("type").String()
 	switch ptype {
-	case "input_text", "output_text":
+	case "input_text", "output_text", "text":
 		if t := part.Get("text"); t.Exists() {
 			contentPart := []byte(`{"type":"text","text":""}`)
 			contentPart, _ = ojson.SetBytes(contentPart, "text", t.String())
@@ -1656,29 +1851,138 @@ func convertResponsesContentPartToClaude(part ojson.Result) []byte {
 		contentPart := []byte(`{"type":"image","source":{"type":"url","url":""}}`)
 		contentPart, _ = ojson.SetBytes(contentPart, "source.url", url)
 		return contentPart
-	case "input_file":
-		fileData := part.Get("file_data").String()
-		if fileData == "" {
-			return nil
+	case "input_file", "file":
+		if contentPart, ok := convertResponsesInputFileToClaude(part); ok {
+			return contentPart
 		}
-		mediaType := "application/octet-stream"
-		data := fileData
-		if strings.HasPrefix(fileData, "data:") {
-			trimmed := strings.TrimPrefix(fileData, "data:")
-			mediaAndData := strings.SplitN(trimmed, ";base64,", 2)
-			if len(mediaAndData) == 2 {
-				if mediaAndData[0] != "" {
-					mediaType = mediaAndData[0]
-				}
-				data = mediaAndData[1]
-			}
-		}
-		cpDoc := ojson.NewDoc([]byte(`{"type":"document","source":{"type":"base64","media_type":"","data":""}}`))
-		_ = cpDoc.Set("source.media_type", mediaType)
-		_ = cpDoc.Set("source.data", data)
-		return cpDoc.Bytes()
+		return nil
 	}
 	return nil
+}
+
+func isGenericClaudeInputFileMIME(mimeType string) bool {
+	m := strings.ToLower(strings.TrimSpace(mimeType))
+	return m == "" || m == "application/octet-stream" || m == "binary/octet-stream"
+}
+
+func isSupportedClaudeDocumentMIME(mimeType string) bool {
+	m := strings.ToLower(strings.TrimSpace(mimeType))
+	if isGenericClaudeInputFileMIME(m) {
+		return false
+	}
+	return m == "application/pdf" || m == "text/plain"
+}
+
+func resolveClaudeInputFileFallbackMIME(part ojson.Result, filename string) string {
+	for _, candidate := range []string{
+		part.Get("mime_type").String(),
+		part.Get("file.mime_type").String(),
+		part.Get("format").String(),
+		part.Get("file.format").String(),
+	} {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" || isGenericClaudeInputFileMIME(candidate) {
+			continue
+		}
+		if strings.Contains(candidate, "/") {
+			return candidate
+		}
+		if mapped := misc.MimeTypes[strings.ToLower(strings.TrimPrefix(candidate, "."))]; mapped != "" && !isGenericClaudeInputFileMIME(mapped) {
+			return mapped
+		}
+	}
+	if filename != "" {
+		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
+		if mapped := misc.MimeTypes[ext]; mapped != "" && !isGenericClaudeInputFileMIME(mapped) {
+			return mapped
+		}
+	}
+	return ""
+}
+
+func convertResponsesInputFileToClaude(part ojson.Result) ([]byte, bool) {
+	filename := strings.TrimSpace(part.Get("filename").String())
+	if filename == "" {
+		filename = strings.TrimSpace(part.Get("file.filename").String())
+	}
+	fileData := strings.TrimSpace(part.Get("file_data").String())
+	if fileData == "" {
+		fileData = strings.TrimSpace(part.Get("file.file_data").String())
+	}
+	fileURL := strings.TrimSpace(part.Get("file_url").String())
+	if fileURL == "" {
+		fileURL = strings.TrimSpace(part.Get("file.file_url").String())
+	}
+	if fileData == "" && len(fileURL) >= 5 && strings.EqualFold(fileURL[:5], "data:") {
+		fileData = fileURL
+		fileURL = ""
+	}
+
+	fallbackMIME := resolveClaudeInputFileFallbackMIME(part, filename)
+	if fileData != "" {
+		var mediaType, data string
+		if len(fileData) >= 5 && strings.EqualFold(fileData[:5], "data:") {
+			metadata, payload, found := strings.Cut(fileData[5:], ",")
+			payload = strings.TrimSpace(payload)
+			if !found || payload == "" {
+				return nil, false
+			}
+			fields := strings.Split(metadata, ";")
+			isBase64 := false
+			for _, field := range fields[1:] {
+				if strings.EqualFold(strings.TrimSpace(field), "base64") {
+					isBase64 = true
+					break
+				}
+			}
+			if !isBase64 {
+				return nil, false
+			}
+			mediaType = strings.TrimSpace(fields[0])
+			data = payload
+		} else {
+			var ok bool
+			mediaType, data, ok = common.NormalizeOpenAIFileData(filename, fallbackMIME, fileData)
+			if !ok {
+				data = fileData
+				mediaType = fallbackMIME
+			}
+		}
+		if isGenericClaudeInputFileMIME(mediaType) {
+			if fallbackMIME != "" {
+				mediaType = fallbackMIME
+			} else if strings.HasPrefix(data, "JVBERi0") {
+				mediaType = "application/pdf"
+			}
+		}
+		if !isSupportedClaudeDocumentMIME(mediaType) || data == "" {
+			return nil, false
+		}
+		normalizedMIME := strings.ToLower(strings.TrimSpace(mediaType))
+		if normalizedMIME == "text/plain" {
+			decoded, errDecode := base64.StdEncoding.DecodeString(data)
+			if errDecode != nil {
+				decoded, errDecode = base64.RawStdEncoding.DecodeString(data)
+			}
+			if errDecode != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
+				return nil, false
+			}
+			cpDoc := ojson.NewDoc([]byte(`{"type":"document","source":{"type":"text","media_type":"text/plain","data":""}}`))
+			_ = cpDoc.Set("source.data", string(decoded))
+			return cpDoc.Bytes(), true
+		}
+		cpDoc := ojson.NewDoc([]byte(`{"type":"document","source":{"type":"base64","media_type":"","data":""}}`))
+		_ = cpDoc.Set("source.media_type", normalizedMIME)
+		_ = cpDoc.Set("source.data", data)
+		return cpDoc.Bytes(), true
+	}
+
+	if common.IsHTTPURL(fileURL) {
+		cpDoc := ojson.NewDoc([]byte(`{"type":"document","source":{"type":"url","url":""}}`))
+		_ = cpDoc.Set("source.url", fileURL)
+		return cpDoc.Bytes(), true
+	}
+	return nil, false
 }
 
 func convertResponsesToolDescriptorToClaude(descriptor responsesToolDescriptor, claudeName string) ([]byte, bool) {
@@ -1881,6 +2185,118 @@ func responsesToolDescriptorPrecedes(left, right responsesToolDescriptor) bool {
 		return left.direct
 	}
 	return left.order < right.order
+}
+
+func resolveResponsesAllowedToolsFilter(root ojson.Result, winners map[string]responsesToolDescriptor, toolSearch bool) (active bool, mode string, modeValid bool, allowedWinners map[string]responsesToolDescriptor) {
+	toolChoice := root.Get("tool_choice")
+	if !toolChoice.Exists() || toolChoice.Type != ojson.JSON {
+		return false, "", false, nil
+	}
+	if strings.TrimSpace(toolChoice.Get("type").String()) != "allowed_tools" {
+		return false, "", false, nil
+	}
+	mode, toolsArr := extractResponsesAllowedToolsChoice(toolChoice)
+	switch mode {
+	case "", "auto", "required", "any", "none":
+		modeValid = true
+	default:
+		return true, mode, false, map[string]responsesToolDescriptor{}
+	}
+	acceptedNames := make(map[string]struct{}, len(winners))
+	for name := range winners {
+		acceptedNames[name] = struct{}{}
+	}
+	toolNameMap := responsesToolNameMap(root, acceptedNames, toolSearch)
+	entries := toolsArr.Array()
+	allowedWinners = make(map[string]responsesToolDescriptor, len(winners))
+	for name, descriptor := range winners {
+		if matchesResponsesAllowedTools(descriptor, entries, toolNameMap) {
+			allowedWinners[name] = descriptor
+		}
+	}
+	return true, mode, true, allowedWinners
+}
+
+func extractResponsesAllowedToolsChoice(toolChoice ojson.Result) (string, ojson.Result) {
+	mode := strings.ToLower(strings.TrimSpace(toolChoice.Get("mode").String()))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(toolChoice.Get("allowed_tools.mode").String()))
+	}
+	toolsArr := toolChoice.Get("tools")
+	if !toolsArr.IsArray() {
+		toolsArr = toolChoice.Get("allowed_tools.tools")
+	}
+	return mode, toolsArr
+}
+
+func matchesResponsesAllowedTools(descriptor responsesToolDescriptor, entries []ojson.Result, toolNameMap map[string]string) bool {
+	for _, entry := range entries {
+		if matchesResponsesAllowedToolEntry(descriptor, entry, toolNameMap) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesResponsesAllowedToolEntry(descriptor responsesToolDescriptor, entry ojson.Result, toolNameMap map[string]string) bool {
+	entryType := strings.ToLower(strings.TrimSpace(entry.Get("type").String()))
+	switch entryType {
+	case "web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11":
+		return descriptor.toolType == "web_search"
+	case responsesToolSearchType:
+		return descriptor.clientSearch || descriptor.toolType == responsesToolSearchType
+	case "namespace":
+		ns := strings.TrimSpace(entry.Get("name").String())
+		if ns == "" {
+			ns = strings.TrimSpace(entry.Get("namespace").String())
+		}
+		return ns != "" && descriptor.namespace == ns
+	case "function", "custom", "tool", "":
+		switch entryType {
+		case "function":
+			if descriptor.toolType != "function" {
+				return false
+			}
+		case "custom":
+			if descriptor.toolType != "custom" {
+				return false
+			}
+		default:
+			if descriptor.toolType != "function" && descriptor.toolType != "custom" {
+				return false
+			}
+		}
+		fn := strings.TrimSpace(entry.Get("function.name").String())
+		if fn == "" {
+			fn = strings.TrimSpace(entry.Get("custom.name").String())
+		}
+		if fn == "" {
+			fn = strings.TrimSpace(entry.Get("name").String())
+		}
+		if fn == "" {
+			return false
+		}
+		ns := strings.TrimSpace(entry.Get("namespace").String())
+		if ns == "" {
+			ns = strings.TrimSpace(entry.Get("function.namespace").String())
+		}
+		if ns == "" {
+			ns = strings.TrimSpace(entry.Get("custom.namespace").String())
+		}
+		if ns != "" {
+			return descriptor.namespace == ns && (descriptor.childName == fn || descriptor.name == qualifyResponsesNamespaceToolName(ns, fn))
+		}
+		if mapped := toolNameMap[fn]; mapped != "" {
+			fn = mapped
+		}
+		return descriptor.name == fn
+	default:
+		if entryType == "" || descriptor.toolType != entryType {
+			return false
+		}
+		entryName := strings.TrimSpace(entry.Get("name").String())
+		return entryName == "" || descriptor.name == entryName
+	}
 }
 
 func responsesToolWinners(root ojson.Result, toolSearch bool) map[string]responsesToolDescriptor {

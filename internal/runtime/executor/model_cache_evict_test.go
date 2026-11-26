@@ -54,36 +54,6 @@ func TestEvictExpiredManagedProviderModelCache(t *testing.T) {
 	}
 }
 
-func TestEvictAllAndExpiredCopilotModelCaches(t *testing.T) {
-	sharedModelCacheMu.Lock()
-	snapshot := sharedModelCache
-	sharedModelCache = make(map[string]*sharedModelCacheEntry)
-	sharedModelCacheMu.Unlock()
-	t.Cleanup(func() {
-		sharedModelCacheMu.Lock()
-		sharedModelCache = snapshot
-		sharedModelCacheMu.Unlock()
-	})
-
-	sharedModelCacheMu.Lock()
-	sharedModelCache["auth-fresh"] = &sharedModelCacheEntry{fetchedAt: time.Now()}
-	sharedModelCache["auth-stale"] = &sharedModelCacheEntry{fetchedAt: time.Now().Add(-time.Hour)}
-	sharedModelCacheMu.Unlock()
-
-	expired := EvictExpiredCopilotModelCaches()
-	if !slices.Contains(expired, "auth-stale") || slices.Contains(expired, "auth-fresh") {
-		t.Fatalf("expired auths %v, want only auth-stale", expired)
-	}
-
-	EvictAllCopilotModelCaches()
-	sharedModelCacheMu.Lock()
-	remaining := len(sharedModelCache)
-	sharedModelCacheMu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("EvictAllCopilotModelCaches left %d entries, want 0", remaining)
-	}
-}
-
 func TestEvictExpiredChutesModelCache(t *testing.T) {
 	chutesModelCacheMu.Lock()
 	snapshot := chutesModelCache

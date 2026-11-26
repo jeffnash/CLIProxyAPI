@@ -49,18 +49,15 @@ func TestManagerRegisterExecutorNormalizesProviderKey(t *testing.T) {
 func TestManagerRemoveDeletesModelPoolOffsetsForAuth(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	manager.auths["auth-1"] = &Auth{ID: "auth-1", Provider: "openai"}
-	manager.modelPoolOffsets["auth-1|openai|model-a"] = 3
-	manager.modelPoolOffsets["auth-1|openai|model-b"] = 4
-	manager.modelPoolOffsets["auth-2|openai|model-a"] = 5
+	manager.modelPoolOffsets["auth-1"] = map[string]int{"openai|model-a": 3, "openai|model-b": 4}
+	manager.modelPoolOffsets["auth-2"] = map[string]int{"openai|model-a": 5}
 
 	manager.Remove(context.Background(), "auth-1")
 
-	for key := range manager.modelPoolOffsets {
-		if key == "auth-1|openai|model-a" || key == "auth-1|openai|model-b" {
-			t.Fatalf("modelPoolOffsets still contains removed auth key %q", key)
-		}
+	if _, ok := manager.modelPoolOffsets["auth-1"]; ok {
+		t.Fatal("modelPoolOffsets still contains removed auth")
 	}
-	if got := manager.modelPoolOffsets["auth-2|openai|model-a"]; got != 5 {
+	if got := manager.modelPoolOffsets["auth-2"]["openai|model-a"]; got != 5 {
 		t.Fatalf("remaining offset = %d, want 5", got)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
@@ -23,7 +24,7 @@ const (
 	// manifest has not been fetched yet or cannot be reached. Cloud Code rejects
 	// newer models for clients below 2.23.0, so this floor must stay at or above
 	// that version.
-	antigravityFallbackVersion = "2.29.0"
+	antigravityFallbackVersion = "2.35.2"
 	antigravityCLIPlatform     = "darwin/arm64"
 	antigravityCLIClientName   = "aidev_client"
 	antigravityHubPlatform     = "os_type=darwin; arch=arm64"
@@ -55,19 +56,22 @@ type antigravityGCSPrefix struct {
 	Prefix string `xml:"Prefix"`
 }
 
-type antigravitySemVersion struct {
-	raw   string
-	parts [3]int
-}
-
 // Changelists belong to specific Hub releases, not to the latest manifest in
-// general. Update the fallback release and its entry together. The 2.24.0 value
-// was verified in the official darwin-arm archive's webm_encoder build metadata.
-// Unknown releases keep their online version without claiming another build's CL.
+// general. Update the fallback release and its entry together. Newer entries
+// are verified from official language_server --stamp build metadata. Unmapped
+// releases fall back to the highest mapped (version, cl) pair so User-Agent
+// never omits cl= or pairs a newer version with an older build's CL.
 var antigravityHubChangelists = map[string]string{
 	"2.23.0": "998057262",
 	"2.24.0": "1000335682",
 	"2.29.0": "1013060670",
+	"2.32.1": "1021296516",
+	"2.32.2": "1022991777",
+	"2.33.0": "1023160026",
+	"2.34.0": "1026637980",
+	"2.35.0": "1028447422",
+	"2.35.1": "1029194470",
+	"2.35.2": "1029311855",
 }
 
 type antigravityHubUpdaterManifest struct {
@@ -75,24 +79,66 @@ type antigravityHubUpdaterManifest struct {
 }
 
 var (
-	cachedAntigravityVersion = antigravityFallbackVersion
-	antigravityVersionMu     sync.RWMutex
-	antigravityVersionExpiry time.Time
-	antigravityUpdaterOnce   sync.Once
+	cachedAntigravityVersion        = antigravityFallbackVersion
+	antigravityVersionProxyURL      string
+	antigravityVersionProxyProvider func() string
+	antigravityVersionMu            sync.RWMutex
+	antigravityVersionExpiry        time.Time
+	antigravityUpdaterCtx           context.Context
+	antigravityUpdaterCancel        context.CancelFunc
+	antigravityVersionRefreshed     chan struct{}
+	antigravityVersionTrigger       <-chan struct{}
 )
 
-// StartAntigravityVersionUpdater starts a background goroutine that periodically refreshes the cached antigravity version.
+// StartAntigravityVersionUpdater starts a background goroutine that periodically refreshes the cached antigravity version
+// using the inherited process environment proxy settings. If an updater is already active, this call is a no-op so it
+// preserves the active updater and its proxy configuration.
 // This is intentionally decoupled from request execution to avoid blocking executors on version lookups.
 func StartAntigravityVersionUpdater(ctx context.Context) {
-	antigravityUpdaterOnce.Do(func() {
-		go runAntigravityVersionUpdater(ctx)
-	})
+	startAntigravityVersionUpdater(ctx, "", nil, false)
 }
 
-func runAntigravityVersionUpdater(ctx context.Context) {
+// StartAntigravityVersionUpdaterWithProxy starts a background goroutine that periodically refreshes the cached
+// antigravity version using proxyURL (empty inherits process environment proxies, "direct"/"none" bypasses them).
+// A later call cancels any previous updater goroutine and binds the new context and proxy URL.
+func StartAntigravityVersionUpdaterWithProxy(ctx context.Context, proxyURL string) {
+	startAntigravityVersionUpdater(ctx, proxyURL, nil, true)
+}
+
+// StartAntigravityVersionUpdaterWithProxyProvider starts a background goroutine that periodically refreshes the cached
+// antigravity version, resolving the current proxy setting dynamically on each fetch via proxyProvider.
+// A later call cancels any previous updater goroutine and binds the new context and proxy provider.
+func StartAntigravityVersionUpdaterWithProxyProvider(ctx context.Context, proxyProvider func() string) {
+	startAntigravityVersionUpdater(ctx, "", proxyProvider, true)
+}
+
+func startAntigravityVersionUpdater(ctx context.Context, proxyURL string, proxyProvider func() string, replaceActive bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+
+	antigravityVersionMu.Lock()
+	if !replaceActive && antigravityUpdaterCtx != nil && antigravityUpdaterCtx.Err() == nil {
+		antigravityVersionMu.Unlock()
+		cancel()
+		return
+	}
+	if antigravityUpdaterCancel != nil {
+		antigravityUpdaterCancel()
+	}
+	antigravityUpdaterCtx = runCtx
+	antigravityUpdaterCancel = cancel
+	antigravityVersionProxyURL = strings.TrimSpace(proxyURL)
+	antigravityVersionProxyProvider = proxyProvider
+	trigger := antigravityVersionTrigger
+	antigravityVersionMu.Unlock()
+
+	go runAntigravityVersionUpdater(runCtx, cancel, trigger)
+}
+
+func runAntigravityVersionUpdater(ctx context.Context, cancel context.CancelFunc, trigger <-chan struct{}) {
+	defer cancel()
 
 	ticker := time.NewTicker(antigravityVersionCacheTTL / 2)
 	defer ticker.Stop()
@@ -107,33 +153,47 @@ func runAntigravityVersionUpdater(ctx context.Context) {
 			return
 		case <-ticker.C:
 			refreshAntigravityVersion(ctx)
+		case <-trigger:
+			refreshAntigravityVersion(ctx)
 		}
 	}
 }
 
 func refreshAntigravityVersion(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+
 	version, errFetch := fetchAntigravityLatestVersion(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 
 	antigravityVersionMu.Lock()
-	defer antigravityVersionMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		antigravityVersionMu.Unlock()
+		return
+	}
 
 	now := time.Now()
 
-	if errFetch == nil {
+	switch {
+	case errFetch == nil:
 		cachedAntigravityVersion = version
 		antigravityVersionExpiry = now.Add(antigravityVersionCacheTTL)
+		antigravityVersionMu.Unlock()
 		log.WithField("version", version).Info("fetched latest antigravity version")
-		return
-	}
-
-	if cachedAntigravityVersion == "" || now.After(antigravityVersionExpiry) {
+	case cachedAntigravityVersion == "" || now.After(antigravityVersionExpiry):
 		cachedAntigravityVersion = antigravityFallbackVersion
 		antigravityVersionExpiry = now.Add(antigravityVersionCacheTTL)
+		antigravityVersionMu.Unlock()
 		log.WithError(errFetch).Warn("failed to refresh antigravity version, using fallback version")
-		return
+	default:
+		antigravityVersionMu.Unlock()
+		log.WithError(errFetch).Debug("failed to refresh antigravity version, keeping cached value")
 	}
 
-	log.WithError(errFetch).Debug("failed to refresh antigravity version, keeping cached value")
+	notifyAntigravityVersionRefreshed()
 }
 
 // AntigravityLatestVersion returns the cached antigravity version refreshed by StartAntigravityVersionUpdater.
@@ -150,11 +210,48 @@ func AntigravityLatestVersion() string {
 	return antigravityFallbackVersion
 }
 
+func resolveAntigravityHubVersionAndChangelist(version string) (string, string) {
+	if changelist := antigravityHubChangelists[version]; changelist != "" {
+		return version, changelist
+	}
+
+	var (
+		bestVersion string
+		bestCL      string
+		bestSemver  [3]int
+		hasBest     bool
+	)
+	for candidateVersion, candidateCL := range antigravityHubChangelists {
+		if candidateCL == "" {
+			continue
+		}
+		parsed, ok := parseAntigravitySemVersion(candidateVersion)
+		if !ok {
+			continue
+		}
+		if !hasBest || compareAntigravitySemVersion(parsed, bestSemver) > 0 {
+			bestVersion = candidateVersion
+			bestCL = candidateCL
+			bestSemver = parsed
+			hasBest = true
+		}
+	}
+	if hasBest {
+		return bestVersion, bestCL
+	}
+	return antigravityFallbackVersion, antigravityHubChangelists[antigravityFallbackVersion]
+}
+
+func antigravityEffectiveVersion() string {
+	version, _ := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
+	return version
+}
+
 // AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
 func AntigravityUserAgent() string {
-	version := AntigravityLatestVersion()
+	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
 	metadata := "aidev_client; " + antigravityHubPlatform
-	if changelist := antigravityHubChangelists[version]; changelist != "" {
+	if changelist != "" {
 		metadata += "; cl=" + changelist
 	}
 	return fmt.Sprintf("antigravity/hub/%s (%s)", version, metadata)
@@ -238,14 +335,14 @@ func AntigravityVersionFromUserAgent(userAgent string) string {
 			}
 			rest = strings.TrimSpace(rest)
 			if rest == "" {
-				return AntigravityLatestVersion()
+				return antigravityEffectiveVersion()
 			}
 			return rest
 		}
 	}
 	const legacyPrefix = "antigravity/"
 	if !strings.HasPrefix(lower, legacyPrefix) {
-		return AntigravityLatestVersion()
+		return antigravityEffectiveVersion()
 	}
 	rest := base[len(legacyPrefix):]
 	if idx := strings.IndexAny(rest, " 	"); idx >= 0 {
@@ -253,7 +350,7 @@ func AntigravityVersionFromUserAgent(userAgent string) string {
 	}
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
-		return AntigravityLatestVersion()
+		return antigravityEffectiveVersion()
 	}
 	return rest
 }
@@ -262,12 +359,49 @@ func antigravityCLIUpdaterManifestName() string {
 	return strings.ReplaceAll(antigravityCLIPlatform, "/", "_")
 }
 
+func resolveAntigravityVersionProxyURL() string {
+	antigravityVersionMu.RLock()
+	provider := antigravityVersionProxyProvider
+	proxyURL := antigravityVersionProxyURL
+	antigravityVersionMu.RUnlock()
+
+	if provider != nil {
+		return strings.TrimSpace(provider())
+	}
+	return strings.TrimSpace(proxyURL)
+}
+
+func antigravityVersionHTTPClient() (*http.Client, func(), error) {
+	proxyURL := resolveAntigravityVersionProxyURL()
+
+	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
+	if errBuild != nil {
+		return nil, nil, fmt.Errorf("build antigravity version proxy transport (%s): %w", proxyutil.Redact(proxyURL), errBuild)
+	}
+
+	client := &http.Client{Timeout: antigravityFetchTimeout}
+	if transport != nil {
+		client.Transport = transport
+		return client, transport.CloseIdleConnections, nil
+	}
+	return client, nil, nil
+}
+
 func fetchAntigravityLatestVersion(ctx context.Context) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return "", errCtx
+	}
 
-	client := &http.Client{Timeout: antigravityFetchTimeout}
+	client, closeTransport, errClient := antigravityVersionHTTPClient()
+	if errClient != nil {
+		return "", errClient
+	}
+	if closeTransport != nil {
+		defer closeTransport()
+	}
 
 	version, errHub := fetchAntigravityHubLatestManifestVersion(ctx, client)
 	if errHub == nil {
@@ -340,7 +474,11 @@ func fetchAntigravityCLIUpdaterManifestVersion(ctx context.Context, client *http
 }
 
 func fetchAntigravityHubLatestManifestVersion(ctx context.Context, client *http.Client) (string, error) {
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodGet, antigravityHubLatestManifestURL, nil)
+	antigravityVersionMu.RLock()
+	manifestURL := antigravityHubLatestManifestURL
+	antigravityVersionMu.RUnlock()
+
+	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
 	if errReq != nil {
 		return "", fmt.Errorf("build antigravity Hub updater manifest request: %w", errReq)
 	}
@@ -409,11 +547,10 @@ func fetchAntigravityCLILatestVersion(ctx context.Context, client *http.Client) 
 	if version == "" {
 		return "", errors.New("antigravity CLI latest returned empty version")
 	}
-	semVersion, ok := parseAntigravitySemVersion(version)
-	if !ok {
+	if !isValidAntigravitySemVersion(version) {
 		return "", fmt.Errorf("antigravity CLI latest returned invalid version %q", version)
 	}
-	return semVersion.raw, nil
+	return version, nil
 }
 
 func fetchAntigravityCLIGCSLatestVersion(ctx context.Context, client *http.Client) (string, error) {
@@ -450,7 +587,8 @@ func fetchAntigravityCLIGCSLatestVersion(ctx context.Context, client *http.Clien
 }
 
 func latestAntigravityCLIVersionFromPrefixes(prefixes []string) (string, error) {
-	var best antigravitySemVersion
+	var best [3]int
+	bestRaw := ""
 	found := false
 
 	for _, prefix := range prefixes {
@@ -464,6 +602,7 @@ func latestAntigravityCLIVersionFromPrefixes(prefixes []string) (string, error) 
 		}
 		if !found || compareAntigravitySemVersion(semVersion, best) > 0 {
 			best = semVersion
+			bestRaw = version
 			found = true
 		}
 	}
@@ -472,7 +611,7 @@ func latestAntigravityCLIVersionFromPrefixes(prefixes []string) (string, error) 
 		return "", errors.New("antigravity-cli GCS list contained no version prefixes")
 	}
 
-	return best.raw, nil
+	return bestRaw, nil
 }
 
 func antigravityCLIVersionFromPrefix(prefix string) (string, bool) {
@@ -518,60 +657,113 @@ func antigravityCLIVersionFromPrefix(prefix string) (string, bool) {
 	return version, true
 }
 
-func parseAntigravitySemVersion(version string) (antigravitySemVersion, bool) {
+func parseAntigravitySemVersion(version string) ([3]int, bool) {
+	var parsed [3]int
 	parts := strings.Split(version, ".")
 	if len(parts) != 3 {
-		return antigravitySemVersion{}, false
+		return parsed, false
 	}
 
-	semVersion := antigravitySemVersion{raw: version}
 	for i, part := range parts {
 		if part == "" {
-			return antigravitySemVersion{}, false
+			return parsed, false
 		}
 		for _, ch := range part {
 			if ch < '0' || ch > '9' {
-				return antigravitySemVersion{}, false
+				return parsed, false
 			}
 		}
 		value, errParse := strconv.Atoi(part)
 		if errParse != nil {
-			return antigravitySemVersion{}, false
+			return parsed, false
 		}
-		semVersion.parts[i] = value
+		parsed[i] = value
 	}
 
-	return semVersion, true
+	return parsed, true
 }
 
-func compareAntigravitySemVersion(left antigravitySemVersion, right antigravitySemVersion) int {
-	for i := range left.parts {
-		if left.parts[i] > right.parts[i] {
-			return 1
-		}
-		if left.parts[i] < right.parts[i] {
+func compareAntigravitySemVersion(a, b [3]int) int {
+	for i := range a {
+		if a[i] < b[i] {
 			return -1
+		}
+		if a[i] > b[i] {
+			return 1
 		}
 	}
 	return 0
 }
 
 func isValidAntigravitySemVersion(version string) bool {
-	parts := strings.Split(version, ".")
-	if len(parts) != 3 {
-		return false
-	}
+	_, ok := parseAntigravitySemVersion(version)
+	return ok
+}
 
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, ch := range part {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
+func notifyAntigravityVersionRefreshed() {
+	antigravityVersionMu.RLock()
+	ch := antigravityVersionRefreshed
+	antigravityVersionMu.RUnlock()
+	if ch == nil {
+		return
 	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
 
-	return true
+// OverrideAntigravityHubManifestURLForTest overrides the Antigravity Hub manifest URL for testing purposes.
+func OverrideAntigravityHubManifestURLForTest(url string) func() {
+	antigravityVersionMu.Lock()
+	old := antigravityHubLatestManifestURL
+	antigravityHubLatestManifestURL = url
+	antigravityVersionMu.Unlock()
+	return func() {
+		antigravityVersionMu.Lock()
+		antigravityHubLatestManifestURL = old
+		antigravityVersionMu.Unlock()
+	}
+}
+
+// SetAntigravityVersionCacheForTest overrides the cached Antigravity version and expiry for testing purposes.
+func SetAntigravityVersionCacheForTest(version string, expiry time.Time) func() {
+	antigravityVersionMu.Lock()
+	oldVersion := cachedAntigravityVersion
+	oldExpiry := antigravityVersionExpiry
+	cachedAntigravityVersion = version
+	antigravityVersionExpiry = expiry
+	antigravityVersionMu.Unlock()
+	return func() {
+		antigravityVersionMu.Lock()
+		cachedAntigravityVersion = oldVersion
+		antigravityVersionExpiry = oldExpiry
+		antigravityVersionMu.Unlock()
+	}
+}
+
+// SetAntigravityVersionRefreshedHookForTest receives one signal after each non-cancelled refresh attempt.
+func SetAntigravityVersionRefreshedHookForTest(ch chan struct{}) func() {
+	antigravityVersionMu.Lock()
+	old := antigravityVersionRefreshed
+	antigravityVersionRefreshed = ch
+	antigravityVersionMu.Unlock()
+	return func() {
+		antigravityVersionMu.Lock()
+		antigravityVersionRefreshed = old
+		antigravityVersionMu.Unlock()
+	}
+}
+
+// SetAntigravityVersionTriggerForTest installs a trigger channel that drives periodic refreshes in tests.
+func SetAntigravityVersionTriggerForTest(ch <-chan struct{}) func() {
+	antigravityVersionMu.Lock()
+	old := antigravityVersionTrigger
+	antigravityVersionTrigger = ch
+	antigravityVersionMu.Unlock()
+	return func() {
+		antigravityVersionMu.Lock()
+		antigravityVersionTrigger = old
+		antigravityVersionMu.Unlock()
+	}
 }

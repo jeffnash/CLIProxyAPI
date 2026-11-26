@@ -15,7 +15,7 @@ type metadataAssertingExecutor struct {
 	t *testing.T
 }
 
-func (e *metadataAssertingExecutor) Identifier() string { return "copilot" }
+func (e *metadataAssertingExecutor) Identifier() string { return "codex" }
 
 func (e *metadataAssertingExecutor) Execute(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	e.t.Helper()
@@ -51,10 +51,10 @@ func TestExecuteWithAuthManager_ForcedProviderMetadataPropagates(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(&metadataAssertingExecutor{t: t})
 
-	// Register a minimal Copilot auth (forced_provider should bypass model registration checks).
+	// Register a minimal Codex auth (forced_provider should bypass model registration checks).
 	auth := &coreauth.Auth{
-		ID:       "copilot-auth-1",
-		Provider: "copilot",
+		ID:       "codex-auth-1",
+		Provider: "codex",
 		Status:   coreauth.StatusActive,
 		Metadata: map[string]any{"email": "test@example.com"},
 	}
@@ -67,7 +67,7 @@ func TestExecuteWithAuthManager_ForcedProviderMetadataPropagates(t *testing.T) {
 	})
 
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	if _, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "openai", "copilot-gpt-5", []byte(`{"model":"copilot-gpt-5"}`), ""); errMsg != nil {
+	if _, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "openai", "codex-gpt-5", []byte(`{"model":"codex-gpt-5"}`), ""); errMsg != nil {
 		t.Fatalf("ExecuteWithAuthManager(): %v", errMsg)
 	}
 }
